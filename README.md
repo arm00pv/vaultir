@@ -1,0 +1,41 @@
+# VaultIR — Hybrid Vector (int8) + BM25 + Temporal Episodic Memory Engine (Native Blood)
+
+[![CI](https://github.com/arm00pv/vaultir/actions/workflows/ci.yml/badge.svg)](https://github.com/arm00pv/vaultir/actions/workflows/ci.yml)
+[![Language: Blood](https://img.shields.io/badge/language-Blood%20v0.0.24-dc2626.svg)](https://blood-lang.org/)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+
+**VaultIR** is the third pillar of the native Blood AI agent infrastructure stack alongside **[`ctxir`](https://github.com/arm00pv/ctxir)** (Prefill Context IR) and **[`ZapD`](https://github.com/arm00pv/zapd)** (Lossless Block-Parallel Speculative Decoder + Auto-Healing Proxy).
+
+It compiles to a **single zero-dependency native executable (`vaultir` / `vaultir.exe`)** and a **zero-`Unsafe` C-ABI shared library (`vaultir.dll` / `libvaultir.so` / `libvaultir.dylib` + `vaultir.h`)** combining:
+
+- **Code-Aware Okapi BM25 Inverted Index (`src/bm25.blood`):** Automatically splits `camelCase`, `snake_case`, file paths, and prose for high-recall hybrid code + natural-language search.
+- **Scalar-Quantized `int8` Vector Engine (`src/vector.blood`):** 4x RAM-compressed `f32 -> i8` quantization + exact integer cosine similarity (`[-1000..1000]`) + built-in 128-D zero-dependency semantic feature embedder (works completely offline with zero external embedding API!).
+- **Temporal Episodic Graph + Reciprocal Rank Fusion (`src/engine.blood`):** Links multi-session memories via automatic entity extraction + 1-hop graph boost + hyperbolic half-life temporal recency + TTL expiration pruning.
+- **KV-Cache-Safe `ctxir` `MemorySlice` Output (`src/chunk.blood`):** Emits retrieved memories strictly sorted by deterministic BLAKE3 chunk ID (`MemoryOrdering::SortById`) with exact `ctxir:prefix:v1` cumulative prefix hashes so RAG retrieval **never shuffles blocks and never busts KV prefix caches**!
+- **BLAKE3-Authenticated Binary Persistence (`*.vir`):** Single-file `.vir` vault snapshots verified with a trailing 32-byte BLAKE3-256 integrity digest (formally proven against single-bit tampering via `pkg/verify`).
+- **Native MCP Server (`vaultir mcp`) & HTTP/1.1 Explorer UI (`vaultir serve`):** Plugs directly into Antigravity, Claude Code, Cursor, or any MCP host over JSON-RPC 2.0 `stdio` (`vault_remember`, `vault_search`, `vault_forget`, `vault_stats`), or serves a dark glassmorphic live Memory Explorer at `http://127.0.0.1:8792/ui`.
+
+---
+
+## Quickstart
+
+```powershell
+# Typecheck, lint (0 findings), and run unit + 400 pkg/verify formal proofs
+blood pkg lock
+blood check --all-errors
+blood lint
+blood test --show-output
+
+# Build standalone CLI & zero-Unsafe C-ABI shared library
+blood build vaultir.cli.main -o dist\vaultir.exe
+blood build vaultir --emit cdylib --emit-header dist\vaultir.h -o dist\vaultir.dll
+
+# Run LoCoMo episodic + code-symbol benchmark
+.\dist\vaultir.exe bench
+
+# Start HTTP/1.1 server + live Memory Explorer UI
+.\dist\vaultir.exe serve --port 8792 --vault workspace.vir
+
+# Or attach as a native MCP stdio server in Cursor / Claude Code / Antigravity
+.\dist\vaultir.exe mcp --vault workspace.vir
+```

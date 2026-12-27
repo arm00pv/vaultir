@@ -1,0 +1,212 @@
+namespace vaultir.mcp
+
+// Zero-Dependency Native Blood MCP (Model Context Protocol JSON-RPC 2.0 over stdio) Server.
+// Plugs directly into Antigravity, Claude Code, Cursor, or any MCP host via `vaultir mcp`!
+//
+// Tools exposed:
+//   - vault_remember : Store a fact, code snippet, or episodic memory with scope/session/TTL
+//   - vault_search   : Hybrid BM25 + int8 vector + episodic graph search returning ctxir MemorySlices
+//   - vault_forget   : Soft-delete a memory by its BLAKE3 chunk ID
+//   - vault_stats    : Inspect VaultIR record/entity/term telemetry
+
+priv fn jsonrpc_ok(id_raw: str, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(result_json.len() + 64)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+priv fn jsonrpc_err(id_raw: str, code: i64, msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_raw)
+    out.push_str(",\"error\":{\"code\":")
+    if code < 0 {
+        out.push_byte('-')
+        out.push_u64((0 - code).to_u64())
+    } else {
+        out.push_u64(code.to_u64())
+    }
+    out.push_str(",\"message\":")
+    vaultir.chunk.push_json_str(mut out, msg)
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+priv fn tool_text_result(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    vaultir.chunk.push_json_str(mut out, text)
+    out.push_str("}]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn tools_list_json() -> str {
+    r#"{"tools":[{"name":"vault_remember","description":"Store a fact, code snippet, or episodic memory in VaultIR (BLAKE3 deduplicated, BM25 + int8 vector + entity-graph indexed).","inputSchema":{"type":"object","required":["content"],"properties":{"content":{"type":"string"},"scope":{"type":"string"},"source_id":{"type":"string"},"session_id":{"type":"string"},"timestamp_secs":{"type":"integer"},"ttl_secs":{"type":"integer"}}}},{"name":"vault_search","description":"Hybrid BM25 + int8 vector + temporal episodic graph RRF search returning ranked hits and cache-safe ctxir MemorySlice blocks.","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"scope":{"type":"string"},"top_k":{"type":"integer"},"now_secs":{"type":"integer"}}}},{"name":"vault_forget","description":"Soft-delete a memory record by its BLAKE3 chunk ID.","inputSchema":{"type":"object","required":["id"],"properties":{"id":{"type":"string"}}}},{"name":"vault_stats","description":"Return VaultIR index counts and telemetry.","inputSchema":{"type":"object","properties":{}}}]}"#
+}
+
+/// Pure JSON-RPC 2.0 MCP message dispatcher (testable deterministically without stdio I/O).
+/// Returns `Option<str>` (`None` for JSON-RPC notifications that require no reply).
+pub fn handle_mcp_line(mut v: vaultir.engine.VaultEngine, line: str) -> Option<str> {
+    let trimmed = line.trim()
+    if trimmed.is_empty() { return .None }
+    let cur = std.json.Cursor.new(trimmed)
+
+    let id_raw: str = match try cur.opt_field("id") {
+        .Ok(.Some(id_c)) => {
+            match try id_c.raw() {
+                .Ok(rb) => {
+                    let b = std.bytes.Bytes.with_capacity(rb.len())
+                    b.push_bytes(rb)
+                    b.to_str() ?? "null"
+                }
+                .Err(_) => "null"
+            }
+        }
+        .Ok(.None) => ""
+        .Err(_) => return .Some(jsonrpc_err("null", -32700, "parse error"))
+    }
+
+    let method = (try cur.str_or("method", "")).ok() ?? ""
+    if method == "notifications/initialized" || id_raw.is_empty() {
+        return .None
+    }
+
+    if method == "initialize" {
+        return .Some(jsonrpc_ok(
+            id_raw,
+            "{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"vaultir\",\"version\":\"0.1.0\"}}",
+        ))
+    }
+    if method == "tools/list" {
+        return .Some(jsonrpc_ok(id_raw, tools_list_json()))
+    }
+    if method == "tools/call" {
+        let res: Option<str> = try {
+            let Some(params) = cur.opt_field("params")? else {
+                return .Some(jsonrpc_err(id_raw, -32602, "missing params"))
+            }
+            let tool_name = params.str_or("name", "")?
+            if tool_name == "vault_stats" {
+                return .Some(jsonrpc_ok(id_raw, tool_text_result(v.stats().to_json())))
+            }
+            let Some(args) = params.opt_field("arguments")? else {
+                return .Some(jsonrpc_err(id_raw, -32602, "missing arguments"))
+            }
+            if tool_name == "vault_remember" {
+                let content = args.str_or("content", "")?
+                let scope = args.str_or("scope", "default")?
+                let source_id = args.str_or("source_id", "mcp")?
+                let session_id = args.str_or("session_id", "mcp-session")?
+                let ts = args.u64_or("timestamp_secs", 0)?
+                let ttl = args.u64_or("ttl_secs", 0)?
+                let (cid, is_new) = v.upsert(vaultir.engine.MemoryInput {
+                    content
+                    scope
+                    source_id
+                    session_id
+                    timestamp_secs: ts
+                    ttl_secs: ttl
+                })
+                let out = std.bytes.Bytes.with_capacity(96)
+                out.push_str("{\"id\":")
+                vaultir.chunk.push_json_str(mut out, cid)
+                out.push_str(",\"created\":")
+                if is_new { out.push_str("true") } else { out.push_str("false") }
+                out.push_byte('}')
+                .Some(jsonrpc_ok(id_raw, tool_text_result(out.to_str() ?? "{}")))
+            } else if tool_name == "vault_search" {
+                let query = args.str_or("query", "")?
+                let scope = args.opt_str("scope")?
+                let top_k = args.u64_or("top_k", 5)?
+                let now_secs = args.u64_or("now_secs", 0)?
+                let bundle = v.search(vaultir.engine.SearchQuery {
+                    text: query
+                    scope_filter: scope
+                    now_secs
+                    top_k
+                })
+                .Some(jsonrpc_ok(id_raw, tool_text_result(bundle.to_json())))
+            } else if tool_name == "vault_forget" {
+                let id = args.str_or("id", "")?
+                let ok = v.forget(id)
+                let msg = if ok { "{\"deleted\":true}" } else { "{\"deleted\":false}" }
+                .Some(jsonrpc_ok(id_raw, tool_text_result(msg)))
+            } else {
+                .Some(jsonrpc_err(id_raw, -32601, "unknown tool"))
+            }
+        } catch {
+            std.json.Bad { .. } => .Some(jsonrpc_err(id_raw, -32602, "invalid tool call json"))
+        }
+        return res
+    }
+    .Some(jsonrpc_err(id_raw, -32601, "method not found"))
+}
+
+/// Blocking MCP stdio server loop (`vaultir mcp [--vault path.vir]`).
+pub fn run_mcp_stdio(vault_path: Option<str>) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let eng = vaultir.engine.VaultEngine.new()
+    if vault_path is .Some(vp) {
+        if (try std.sys.Fs.exists(vp)).ok() == .Some(true) {
+            if (try vaultir.engine.load_vault_file(vp)).ok() is .Some(loaded) {
+                eng = loaded
+            }
+        }
+    }
+
+    let pending = std.bytes.Bytes.with_capacity(8192)
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+
+    loop (done: bool = false) {
+        if done { break }
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk)?
+        if n == 0 {
+            if !pending.is_empty() {
+                let tail = pending.to_str() ?? ""
+                if handle_mcp_line(mut eng, tail) is .Some(reply) {
+                    std.sys.Stdio.write_out("${reply}\n")?
+                }
+            }
+            break
+        }
+        pending.push_bytes(chunk.view_of())
+
+        loop (offset: u64 = 0) {
+            let total = pending.len()
+            if offset >= total {
+                pending.clear()
+                break
+            }
+            let view = pending.view_of()
+            let nl_pos: u64 = for i in offset..total {
+                if view[i] == '\n' { break i }
+            } else {
+                std.u64.MAX
+            }
+            if nl_pos == std.u64.MAX {
+                if offset > 0 {
+                    let rem = std.bytes.Bytes.with_capacity(total - offset)
+                    rem.push_bytes(view[offset..total])
+                    pending = rem
+                }
+                break
+            }
+            let line_buf = std.bytes.Bytes.with_capacity(nl_pos - offset)
+            line_buf.push_bytes(view[offset..nl_pos])
+            let line_str = line_buf.to_str() ?? ""
+            if handle_mcp_line(mut eng, line_str) is .Some(reply) {
+                std.sys.Stdio.write_out("${reply}\n")?
+            }
+            continue(nl_pos + 1)
+        }
+        continue(false)
+    }
+
+    if vault_path is .Some(vp) {
+        let _ = (try vaultir.engine.save_vault_file(eng, vp)).ok()
+    }
+}

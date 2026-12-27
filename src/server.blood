@@ -1,0 +1,379 @@
+namespace vaultir.server
+
+// Zero-Dependency Native Blood HTTP/1.1 Keep-Alive Server + Interactive Memory Explorer (`/ui`).
+// Endpoints:
+//   GET  /health        -> JSON health check
+//   GET  /stats         -> Live VaultIR index telemetry
+//   GET  /ui            -> Dark glassmorphic Memory Explorer & Hybrid RRF Playground
+//   POST /v1/remember   -> Upsert memory or auto-chunk a raw document
+//   POST /v1/search     -> Hybrid BM25 + int8 vector + episodic graph RRF search + ctxir MemorySlices
+//   POST /v1/forget     -> Soft-delete a memory by ID
+//   POST /v1/prune      -> Prune TTL-expired memories
+//   POST /v1/save       -> Persist BLAKE3-authenticated .vir snapshot to disk
+
+pub struct HttpResponse {
+    pub status_code: u16
+    pub status_text: str
+    pub content_type: str
+    pub body: str
+}
+
+priv fn ok_json(body: str) -> HttpResponse {
+    HttpResponse { status_code: 200, status_text: "OK", content_type: "application/json", body: body.clone() }
+}
+
+priv fn ok_html(body: str) -> HttpResponse {
+    HttpResponse { status_code: 200, status_text: "OK", content_type: "text/html; charset=utf-8", body: body.clone() }
+}
+
+priv fn err_json(code: u16, status_text: str, msg: str) -> HttpResponse {
+    let out = std.bytes.Bytes.with_capacity(96)
+    out.push_str("{\"error\":")
+    vaultir.chunk.push_json_str(mut out, msg)
+    out.push_byte('}')
+    HttpResponse { status_code: code, status_text: status_text.clone(), content_type: "application/json", body: out.to_str() ?? "{\"error\":\"bad request\"}" }
+}
+
+priv fn dashboard_html() -> str {
+    r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>VaultIR — Hybrid Vector + BM25 + Episodic Memory Console</title>
+<style>
+  :root { color-scheme: dark; }
+  body { margin:0; font-family: system-ui, -apple-system, sans-serif; background: radial-gradient(circle at top, #17153b, #090b14 70%); color:#e6edf7; min-height:100vh; padding:28px; }
+  .wrap { max-width:960px; margin:0 auto; }
+  h1 { margin:0 0 6px; font-size:1.85rem; background:linear-gradient(90deg,#38bdf8,#c084fc,#34d399); -webkit-background-clip:text; color:transparent; }
+  .sub { color:#94a3b8; margin-bottom:22px; font-size:.95rem; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:14px; margin-bottom:20px; }
+  .card { background:rgba(30,41,59,.55); border:1px solid rgba(148,163,184,.18); border-radius:14px; padding:16px 18px; backdrop-filter:blur(10px); margin-bottom:16px; }
+  .lbl { font-size:.75rem; text-transform:uppercase; letter-spacing:.08em; color:#94a3b8; }
+  .val { font-size:1.7rem; font-weight:700; margin-top:6px; color:#f8fafc; }
+  .accent { color:#34d399; }
+  input, textarea { width:100%; box-sizing:border-box; background:#0b1120; color:#e2e8f0; border:1px solid rgba(148,163,184,.25); border-radius:8px; padding:10px; font-family:monospace; font-size:.86rem; }
+  button { background:linear-gradient(90deg,#38bdf8,#a855f7); color:#090b14; border:none; border-radius:8px; padding:9px 16px; font-weight:700; cursor:pointer; }
+  pre { background:#0b1120; padding:12px; border-radius:8px; overflow:auto; font-size:.8rem; color:#a5f3fc; max-height:300px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>VaultIR Memory Engine</h1>
+  <div class="sub">Zero-Dependency Hybrid Vector (int8) + Okapi BM25 + Temporal Episodic Graph &middot; ctxir MemorySlice Native &middot; Blood v0.1.0</div>
+  <div class="grid">
+    <div class="card"><div class="lbl">Active Memories</div><div class="val accent" id="s_act">0</div></div>
+    <div class="card"><div class="lbl">Graph Entities</div><div class="val" id="s_ent">0</div></div>
+    <div class="card"><div class="lbl">BM25 Terms</div><div class="val" id="s_trm">0</div></div>
+    <div class="card"><div class="lbl">Hybrid Searches</div><div class="val accent" id="s_q">0</div></div>
+  </div>
+  <div class="card">
+    <div class="lbl" style="margin-bottom:8px;">Remember Fact / Code / Episode (POST /v1/remember)</div>
+    <textarea id="mem_txt" rows="3" placeholder="Session 9: Dr. Rivera updated Northstar Lab budget to $2,550 on GPU-Node-9 for ZapD-S9."></textarea>
+    <div style="display:flex;gap:10px;margin-top:8px;">
+      <input id="mem_scope" value="workspace" style="max-width:180px;">
+      <button onclick="remember()">Store in VaultIR</button>
+      <span id="rem_out" style="align-self:center;font-family:monospace;font-size:.85rem;color:#34d399;"></span>
+    </div>
+  </div>
+  <div class="card">
+    <div class="lbl" style="margin-bottom:8px;">Hybrid RRF Search + ctxir MemorySlice Bundle (POST /v1/search)</div>
+    <div style="display:flex;gap:10px;">
+      <input id="q_txt" placeholder="Search memories, code symbols, or entities (e.g. Northstar Lab budget)..." value="Northstar Lab budget">
+      <button onclick="runSearch()">Search</button>
+    </div>
+    <pre id="q_out">Run a search to inspect ranked hits and deterministic ctxir:prefix:v1 MemorySlice blocks...</pre>
+  </div>
+</div>
+<script>
+async function refreshStats(){
+  try {
+    const s = await (await fetch('/stats')).json();
+    document.getElementById('s_act').textContent = s.active_records;
+    document.getElementById('s_ent').textContent = s.unique_entities;
+    document.getElementById('s_trm').textContent = s.bm25_terms;
+    document.getElementById('s_q').textContent = s.total_searches;
+  } catch(e) {}
+}
+async function remember(){
+  const content = document.getElementById('mem_txt').value.trim();
+  const scope = document.getElementById('mem_scope').value.trim() || 'default';
+  if (!content) return;
+  const r = await (await fetch('/v1/remember',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content,scope})})).json();
+  document.getElementById('rem_out').textContent = 'Stored id=' + r.id + ' (new=' + r.created + ')';
+  refreshStats();
+}
+async function runSearch(){
+  const query = document.getElementById('q_txt').value.trim();
+  if (!query) return;
+  const r = await (await fetch('/v1/search',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query,top_k:5})})).json();
+  document.getElementById('q_out').textContent = JSON.stringify(r, null, 2);
+  refreshStats();
+}
+refreshStats(); setInterval(refreshStats, 2000);
+</script>
+</body>
+</html>"#
+}
+
+/// Pure HTTP router for VaultIR (testable deterministically without socket/Fs I/O).
+pub fn handle_request(mut v: vaultir.engine.VaultEngine, method: str, path: str, body: str) -> HttpResponse {
+    if method == "GET" && path == "/health" {
+        return ok_json("{\"status\":\"ok\",\"engine\":\"vaultir-blood\",\"version\":\"0.1.0\"}")
+    }
+    if method == "GET" && path == "/stats" {
+        return ok_json(v.stats().to_json())
+    }
+    if method == "GET" && (path == "/ui" || path == "/") {
+        return ok_html(dashboard_html())
+    }
+    if method == "POST" && path == "/v1/remember" {
+        return handle_remember(mut v, body)
+    }
+    if method == "POST" && path == "/v1/search" {
+        return handle_search(mut v, body)
+    }
+    if method == "POST" && path == "/v1/forget" {
+        return handle_forget(mut v, body)
+    }
+    if method == "POST" && path == "/v1/prune" {
+        return handle_prune(mut v, body)
+    }
+    err_json(404, "Not Found", "unknown endpoint")
+}
+
+priv fn handle_remember(mut v: vaultir.engine.VaultEngine, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let content = cur.str_or("content", "")?
+        let scope = cur.str_or("scope", "default")?
+        let source_id = cur.str_or("source_id", "http")?
+        let session_id = cur.str_or("session_id", "http-session")?
+        let ts = cur.u64_or("timestamp_secs", 0)?
+        let ttl = cur.u64_or("ttl_secs", 0)?
+        let imp = cur.u64_or("importance_milli", 500)?.to_u32()
+        let chunk_size = cur.u64_or("chunk_bytes", 0)?
+
+        if chunk_size >= 64 {
+            let ids = v.ingest_document(vaultir.engine.IngestDocRequest {
+                source_id
+                scope
+                session_id
+                raw_text: content
+                timestamp_secs: ts
+                max_chunk_bytes: chunk_size
+                overlap_bytes: chunk_size / 6
+            })
+            let out = std.bytes.Bytes.with_capacity(128)
+            out.push_str("{\"chunks\":")
+            out.push_u64(ids.len())
+            out.push_str(",\"ids\":[")
+            for i in 0..ids.len() {
+                if i > 0 { out.push_byte(',') }
+                vaultir.chunk.push_json_str(mut out, ids[i])
+            }
+            out.push_str("]}")
+            return ok_json(out.to_str() ?? "{}")
+        }
+
+        let (cid, is_new) = v.upsert(vaultir.engine.MemoryInput {
+            content
+            scope
+            source_id
+            session_id
+            timestamp_secs: ts
+            ttl_secs: ttl
+            importance_milli: imp
+        })
+        let out = std.bytes.Bytes.with_capacity(96)
+        out.push_str("{\"id\":")
+        vaultir.chunk.push_json_str(mut out, cid)
+        out.push_str(",\"created\":")
+        if is_new { out.push_str("true") } else { out.push_str("false") }
+        out.push_byte('}')
+        return ok_json(out.to_str() ?? "{}")
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid remember json")
+    }
+    res
+}
+
+priv fn handle_search(mut v: vaultir.engine.VaultEngine, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let query = cur.str_or("query", "")?
+        let scope = cur.opt_str("scope")?
+        let top_k = cur.u64_or("top_k", 5)?
+        let now_secs = cur.u64_or("now_secs", 0)?
+        let expand = cur.bool_or("expand_graph", true)?
+        let bundle = v.search(vaultir.engine.SearchQuery {
+            text: query
+            scope_filter: scope
+            now_secs
+            top_k
+            expand_graph: expand
+        })
+        return ok_json(bundle.to_json())
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid search json")
+    }
+    res
+}
+
+priv fn handle_forget(mut v: vaultir.engine.VaultEngine, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let id = cur.str_or("id", "")?
+        let deleted = v.forget(id)
+        if deleted { ok_json("{\"deleted\":true}") } else { ok_json("{\"deleted\":false}") }
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid forget json")
+    }
+    res
+}
+
+priv fn handle_prune(mut v: vaultir.engine.VaultEngine, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let now_secs = cur.u64_or("now_secs", 0)?
+        let pruned = v.prune_expired(now_secs)
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"pruned\":")
+        out.push_u64(pruned)
+        out.push_byte('}')
+        return ok_json(out.to_str() ?? "{}")
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid prune json")
+    }
+    res
+}
+
+priv fn parse_content_length(headers_str: str) -> u64 {
+    let lines = headers_str.lines()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("Content-Length:") || line.starts_with("content-length:") {
+            let parts = line.split(":")
+            if parts.len() >= 2 {
+                return std.num.parse_u64(parts[1].trim()) ?? 0
+            }
+        }
+    }
+    0
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> Option<(str, str, str)> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: u64 = std.u64.MAX
+    let content_len: u64 = 0
+
+    for _i in 0..256 {
+        let n = std.sys.Net.recv(fd, mut buf) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if n == 0 { break }
+        let raw_str = buf.to_str() ?? ""
+        if hdr_end == std.u64.MAX {
+            if (try raw_str.find("\r\n\r\n")).ok() is .Some(pos) {
+                hdr_end = pos + 4
+                let hv: view str = raw_str[0..pos]
+                content_len = parse_content_length(hv.to_owned())
+            }
+        }
+        if hdr_end != std.u64.MAX && buf.len() >= hdr_end + content_len { break }
+        if buf.len() > 2_097_152 { break }
+    }
+    if hdr_end == std.u64.MAX { return .None }
+    let full = buf.to_str() ?? ""
+    let hv: view str = full[0..(hdr_end - 4)]
+    let lines = hv.to_owned().lines()
+    if lines.is_empty() { return .None }
+    let parts = lines[0].trim().split(" ")
+    if parts.len() < 2 { return .None }
+    let method = parts[0].clone()
+    let raw_path = parts[1].clone()
+    let path: str = if (try raw_path.find("?")).ok() is .Some(q) {
+        let p: view str = raw_path[0..q]
+        p.to_owned()
+    } else {
+        raw_path
+    }
+    let body_end = std.num.min(full.len(), hdr_end + content_len)
+    let bv: view str = full[hdr_end..body_end]
+    .Some((method, path, bv.to_owned()))
+}
+
+priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(resp.body.len() + 192)
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(resp.status_code.to_u64())
+    out.push_byte(' ')
+    out.push_str(resp.status_text)
+    out.push_str("\r\nContent-Type: ")
+    out.push_str(resp.content_type)
+    out.push_str("\r\nContent-Length: ")
+    out.push_u64(resp.body.len())
+    out.push_str("\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
+    out.push_str(resp.body)
+    std.sys.Net.send(fd, out) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("vaultir: client closed connection during write")
+            return false
+        }
+    }
+    true
+}
+
+pub fn serve_http(
+    port: u16,
+    vault_path: Option<str>,
+) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+
+    let eng = vaultir.engine.VaultEngine.new()
+    if vault_path is .Some(vp) {
+        if (try std.sys.Fs.exists(vp)).ok() == .Some(true) {
+            if (try vaultir.engine.load_vault_file(vp)).ok() is .Some(loaded) {
+                eng = loaded
+                std.sys.Stdio.write_out("  Loaded Vault : ${eng.stats().active_records} memories from ${vp}\n")?
+            }
+        }
+    }
+
+    std.sys.Stdio.write_out("VaultIR v0.1.0 Hybrid Memory Server (Blood Native) listening on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("  Explorer UI  : http://127.0.0.1:${port}/ui\n")?
+
+    loop (served: u64 = 0) {
+        let client_res = try std.sys.Net.accept(listener)
+        match move client_res {
+            .Ok(conn) => {
+                for _i in 0..500 {
+                    let Some(req) = read_http_request(conn) else { break }
+                    let resp = if req.0 == "POST" && req.1 == "/v1/save" {
+                        let save_target = match vault_path {
+                            .Some(vp) => vp.clone()
+                            .None => "vaultir.vir"
+                        }
+                        match try vaultir.engine.save_vault_file(eng, save_target) {
+                            .Ok(nbytes) => {
+                                let sb = std.bytes.Bytes.new()
+                                sb.push_str("{\"saved\":true,\"bytes\":")
+                                sb.push_u64(nbytes)
+                                sb.push_byte('}')
+                                ok_json(sb.to_str() ?? "{}")
+                            }
+                            .Err(_) => err_json(500, "Internal Server Error", "failed to save .vir file")
+                        }
+                    } else {
+                        handle_request(mut eng, req.0, req.1, req.2)
+                    }
+                    if !write_http_response(conn, resp) { break }
+                }
+                std.sys.Net.close_quiet(move conn)
+                continue(served + 1)
+            }
+            .Err(_) => break
+        }
+    }
+}

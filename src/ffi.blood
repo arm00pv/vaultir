@@ -1,0 +1,59 @@
+namespace vaultir.ffi
+
+// Zero-`Unsafe` Native C-ABI Exports for VaultIR (`vaultir.dll` / `libvaultir.so` / `libvaultir.dylib`).
+
+/// Exact integer `int8` cosine similarity in milli-units (`[-1000..1000]`).
+@export("vaultir_cosine_i8_milli")
+pub fn vaultir_cosine_i8_milli(a: [i8], b: [i8]) -> i32 {
+    vaultir.vector.cosine_i8_milli(a, b)
+}
+
+/// Quantize a dense `f32` embedding vector into symmetric `i8` (`[-127..127]`).
+/// Returns the number of elements written to `out_i8`.
+@export("vaultir_quantize_f32_to_i8")
+pub fn vaultir_quantize_f32_to_i8(src: [f32], mut out_i8: [i8]) -> u64 {
+    let q = vaultir.vector.quantize_f32_to_i8(src)
+    let n = std.num.min(q.len(), out_i8.len())
+    for i in 0..n {
+        out_i8[i] = q[i]
+    }
+    n
+}
+
+/// Compute VaultIR's built-in 128-D zero-dependency semantic feature vector (`i8`) from UTF-8 text.
+/// Returns the number of dimensions written (up to 128).
+@export("vaultir_embed_text_128_i8")
+pub fn vaultir_embed_text_128_i8(text_utf8: [u8], mut out_i8: [i8]) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(text_utf8.len())
+    buf.push_bytes(text_utf8)
+    let s = buf.to_str() ?? ""
+    let v = vaultir.vector.embed_text_128_i8(s)
+    let n = std.num.min(v.len(), out_i8.len())
+    for i in 0..n {
+        out_i8[i] = v[i]
+    }
+    n
+}
+
+/// Compute VaultIR's 24-char deterministic BLAKE3 chunk ID for `(scope, source_id, content)`.
+@export("vaultir_chunk_id")
+pub fn vaultir_chunk_id(
+    scope_utf8: [u8],
+    source_utf8: [u8],
+    content_utf8: [u8],
+    mut out_hex: [u8],
+) -> u64 {
+    let sb = std.bytes.Bytes.with_capacity(scope_utf8.len())
+    sb.push_bytes(scope_utf8)
+    let rb = std.bytes.Bytes.with_capacity(source_utf8.len())
+    rb.push_bytes(source_utf8)
+    let cb = std.bytes.Bytes.with_capacity(content_utf8.len())
+    cb.push_bytes(content_utf8)
+    let id = vaultir.chunk.compute_chunk_id(sb.to_str() ?? "", rb.to_str() ?? "", cb.to_str() ?? "")
+    let raw = std.bytes.of_str(id)
+    let n = std.num.min(raw.len(), out_hex.len())
+    for i in 0..n {
+        out_hex[i] = raw.view_of()[i]
+    }
+    n
+}

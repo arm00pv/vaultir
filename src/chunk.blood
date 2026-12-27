@@ -1,0 +1,193 @@
+namespace vaultir.chunk
+
+// Content-Addressed Document/Code Chunker + ctxir-Compatible BLAKE3 MemorySlice Emitter.
+// Produces deterministic chunk IDs and strictly ID-sorted ctxir MemorySlice payloads so
+// RAG / episodic memory retrieval NEVER shuffles blocks and NEVER busts KV prefix caches!
+
+@derive(Eq, Show)
+pub struct TextChunk {
+    pub chunk_id: str
+    pub source_id: str
+    pub scope: str
+    pub index: u64
+    pub content: str
+    pub byte_len: u64
+}
+
+pub fn normalize_text(input: str) -> str {
+    if !input.contains("\r") {
+        return input.clone()
+    }
+    let s1 = input.replace("\r\n", "\n")
+    s1.replace("\r", "\n")
+}
+
+pub fn hex_encode_32(digest: [u8; 32]) -> str {
+    let hex_chars: [u8; 16] = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = digest[i]
+        out.push_byte(hex_chars[(b >> 4).to_u64()])
+        out.push_byte(hex_chars[(b & 0x0f).to_u64()])
+    }
+    out.to_str() ?? ""
+}
+
+pub fn blake3_hex(bytes: [u8]) -> str {
+    hex_encode_32(std.hash.blake3(bytes))
+}
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(std.json.encode(s))
+}
+
+/// Deterministic content-addressed chunk ID (`vaultir:chunk:v1`) using BLAKE3 (first 24 hex chars).
+pub fn compute_chunk_id(scope: str, source_id: str, content: str) -> str {
+    let norm = normalize_text(content)
+    let h = std.hash.Blake3.new()
+    h.update(b"vaultir:chunk:v1:")
+    h.update(scope)
+    h.update(b"|")
+    h.update(source_id)
+    h.update(b"|")
+    h.update(norm)
+    let full = hex_encode_32(h.finish())
+    let raw = std.bytes.of_str(full)
+    let buf = std.bytes.Bytes.with_capacity(24)
+    buf.push_bytes(raw.view_of()[0..24])
+    buf.to_str() ?? full
+}
+
+/// Find the longest UTF-8 valid prefix length <= `bytes.len()` (never splits a multi-byte scalar).
+pub fn utf8_safe_prefix_len(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    if n == 0 { return 0 }
+    let start = n - 1
+    while start > 0 && (bytes[start] & 0xC0) == 0x80 {
+        start -= 1
+    }
+    let lead = bytes[start]
+    let needed: u64 = if lead < 0x80 {
+        1
+    } else if (lead & 0xE0) == 0xC0 {
+        2
+    } else if (lead & 0xF0) == 0xE0 {
+        3
+    } else if (lead & 0xF8) == 0xF0 {
+        4
+    } else {
+        return start
+    }
+    if start + needed <= n { n } else { start }
+}
+
+/// Split UTF-8 text into deterministic, UTF-8-safe overlapping chunks preferring newline boundaries.
+pub fn chunk_text(
+    source_id: str,
+    scope: str,
+    raw_text: str,
+    max_bytes: u64,
+    overlap_bytes: u64,
+) -> Vec<TextChunk> {
+    let norm = normalize_text(raw_text)
+    let trimmed = norm.trim()
+    let out: Vec<TextChunk> = []
+    if trimmed.is_empty() {
+        return out
+    }
+    let cap = std.num.max(64u64, max_bytes)
+    let ov = std.num.min(overlap_bytes, cap / 2)
+    let raw = std.bytes.of_str(trimmed)
+    let v = raw.view_of()
+    let total = v.len()
+
+    let pos: u64 = 0
+    let idx: u64 = 0
+    while pos < total {
+        let rem = total - pos
+        let take = std.num.min(rem, cap)
+        let safe_end = pos + utf8_safe_prefix_len(v[pos..(pos + take)])
+        if safe_end <= pos { break }
+
+        // Prefer breaking on a newline within the last 25% of the chunk when not at EOF
+        let split_end = safe_end
+        if safe_end < total && (safe_end - pos) > 32 {
+            let scan_floor = pos + ((safe_end - pos) * 3) / 4
+            let nl_idx = for k in scan_floor..safe_end {
+                let rev = safe_end - 1 - (k - scan_floor)
+                if v[rev] == '\n' { break rev + 1 }
+            } else {
+                safe_end
+            }
+            split_end = nl_idx
+        }
+
+        let buf = std.bytes.Bytes.with_capacity(split_end - pos)
+        buf.push_bytes(v[pos..split_end])
+        let content = (buf.to_str() ?? "").trim().clone()
+        if !content.is_empty() {
+            let cid = compute_chunk_id(scope, source_id, content)
+            out.push(TextChunk {
+                chunk_id: cid
+                source_id: source_id.clone()
+                scope: scope.clone()
+                index: idx
+                content: content.clone()
+                byte_len: content.len()
+            })
+            idx += 1
+        }
+
+        if split_end >= total { break }
+        let next_pos = if split_end > pos + ov { split_end - ov } else { split_end }
+        // Advance `next_pos` past any UTF-8 continuation bytes so chunks always start on a scalar boundary
+        while next_pos < total && (v[next_pos] & 0xC0) == 0x80 {
+            next_pos += 1
+        }
+        if next_pos <= pos {
+            pos = split_end
+        } else {
+            pos = next_pos
+        }
+    }
+    out
+}
+
+/// Compute a ctxir-compatible cumulative BLAKE3 prefix hash (`ctxir:prefix:v1`) over an ordered
+/// list of canonical MemorySlice block JSON strings — byte-for-byte identical to ctxir-core & ZapD!
+pub fn compute_ctxir_memory_prefix_hash(canonical_blocks: [str]) -> str {
+    let running: [u8; 32] = std.hash.blake3(b"ctxir:prefix:v1")
+    for i in 0..canonical_blocks.len() {
+        let canon = canonical_blocks[i]
+        let len_buf = std.bytes.Bytes.with_capacity(8)
+        len_buf.push_u64_le(canon.len())
+        let h = std.hash.Blake3.new()
+        h.update(running)
+        h.update(len_buf)
+        h.update(canon)
+        running = h.finish()
+    }
+    hex_encode_32(running)
+}
+
+@derive(Eq, Show)
+pub struct MemorySliceMeta {
+    pub id: str
+    pub source_id: str
+    pub scope: str
+}
+
+/// Format a single memory item as a ctxir-core byte-for-byte canonical `MemorySlice` block JSON.
+pub fn format_ctxir_memory_block(meta: MemorySliceMeta, content: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(content.len() + 160)
+    out.push_str("{\"id\":")
+    push_json_str(mut out, meta.id)
+    out.push_str(",\"payload\":{\"content\":")
+    push_json_str(mut out, normalize_text(content))
+    out.push_str(",\"kind\":\"memory\",\"provenance\":{\"scope\":")
+    push_json_str(mut out, meta.scope)
+    out.push_str(",\"source_id\":")
+    push_json_str(mut out, meta.source_id)
+    out.push_str(",\"version\":null}},\"stratum\":\"memory_slice\"}")
+    out.to_str() ?? "{}"
+}

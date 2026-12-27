@@ -1,0 +1,709 @@
+namespace vaultir.engine
+
+// Unified VaultIR Engine:
+//   1. Content-Addressed BLAKE3 Memory Records + Automatic Entity Graph Linking
+//   2. Hybrid Reciprocal Rank Fusion (Okapi BM25 + Int8 Cosine Vector + Temporal Decay + Multi-Hop Graph Boost)
+//   3. Deterministic `ctxir` MemorySlice Emitter (`SortById` ordering + `ctxir:prefix:v1` BLAKE3 hash)
+//   4. BLAKE3-Authenticated Binary Persistence (`*.vir` v1 format)
+
+@derive(Copy, Eq, Show)
+pub enum VaultError {
+    TooShort
+    BadMagic
+    UnsupportedVersion { version: u32 }
+    TruncatedPayload
+    ChecksumMismatch
+    MalformedUtf8
+}
+
+@derive(Eq, Show)
+pub struct MemoryRecord {
+    pub id: str
+    pub content: str
+    pub scope: str
+    pub source_id: str
+    pub session_id: str
+    pub timestamp_secs: u64
+    /// 0 = never expires; otherwise record expires when `now_secs > timestamp_secs + ttl_secs`.
+    pub ttl_secs: u64
+    /// Importance weight in milli-units (1..1000, default 500).
+    pub importance_milli: u32
+    pub entities: Vec<str>
+    pub vector_i8: Vec<i8>
+    pub deleted: bool
+}
+
+@derive(Eq, Show)
+pub struct MemoryInput {
+    pub content: str
+    pub scope: str = "default"
+    pub source_id: str = "memory"
+    pub session_id: str = "session-0"
+    pub timestamp_secs: u64 = 0
+    pub ttl_secs: u64 = 0
+    pub importance_milli: u32 = 500
+    pub entities: Vec<str> = []
+    pub custom_vec_i8: Option<Vec<i8>> = .None
+}
+
+@derive(Eq, Show)
+pub struct SearchQuery {
+    pub text: str
+    pub scope_filter: Option<str> = .None
+    pub now_secs: u64 = 0
+    pub top_k: u64 = 5
+    pub query_vec_i8: Option<Vec<i8>> = .None
+    pub half_life_secs: u64 = 604_800
+    pub expand_graph: bool = true
+}
+
+@derive(Eq, Show)
+pub struct SearchHit {
+    pub id: str
+    pub content: str
+    pub scope: str
+    pub source_id: str
+    pub session_id: str
+    pub timestamp_secs: u64
+    pub score_milli: u64
+    pub vec_cosine_milli: i32
+    pub graph_boost_milli: u64
+}
+
+@derive(Eq, Show)
+pub struct SearchBundle {
+    pub hits: Vec<SearchHit>
+    /// Retrieved memories emitted in deterministic `id`-sorted canonical `ctxir` MemorySlice JSON
+    /// so downstream KV prefix caches stay 100% warm across turns!
+    pub ctxir_memory_slices: Vec<str>
+    /// Exact `ctxir:prefix:v1` BLAKE3 cumulative prefix hash over `ctxir_memory_slices`.
+    pub ctxir_prefix_hash: str
+}
+
+@derive(Copy, Eq, Show)
+pub struct VaultStats {
+    pub total_records: u64
+    pub active_records: u64
+    pub unique_entities: u64
+    pub bm25_terms: u64
+    pub total_searches: u64
+}
+
+pub struct VaultEngine {
+    pub records: Vec<MemoryRecord>
+    pub id_to_idx: Map<str, u64>
+    pub entity_to_docs: Map<str, Vec<u64>>
+    pub bm25: vaultir.bm25.Bm25Index
+    pub total_searches: u64
+}
+
+pub fn VaultEngine.new() -> VaultEngine {
+    VaultEngine {
+        records: []
+        id_to_idx: Map.new()
+        entity_to_docs: Map.new()
+        bm25: vaultir.bm25.Bm25Index.new()
+        total_searches: 0
+    }
+}
+
+pub fn VaultEngine.stats(v: VaultEngine) -> VaultStats {
+    let active: u64 = 0
+    for i in 0..v.records.len() {
+        if !v.records[i].deleted { active += 1 }
+    }
+    VaultStats {
+        total_records: v.records.len()
+        active_records: active
+        unique_entities: v.entity_to_docs.len()
+        bm25_terms: v.bm25.postings.len()
+        total_searches: v.total_searches
+    }
+}
+
+pub fn VaultStats.to_json(s: VaultStats) -> str {
+    let out = std.bytes.Bytes.with_capacity(192)
+    out.push_str("{\"total_records\":")
+    out.push_u64(s.total_records)
+    out.push_str(",\"active_records\":")
+    out.push_u64(s.active_records)
+    out.push_str(",\"unique_entities\":")
+    out.push_u64(s.unique_entities)
+    out.push_str(",\"bm25_terms\":")
+    out.push_u64(s.bm25_terms)
+    out.push_str(",\"total_searches\":")
+    out.push_u64(s.total_searches)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn SearchBundle.to_json(b: SearchBundle) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_str("{\"ctxir_prefix_hash\":")
+    vaultir.chunk.push_json_str(mut out, b.ctxir_prefix_hash)
+    out.push_str(",\"hits\":[")
+    for i in 0..b.hits.len() {
+        if i > 0 { out.push_byte(',') }
+        let h = b.hits[i]
+        out.push_str("{\"id\":")
+        vaultir.chunk.push_json_str(mut out, h.id)
+        out.push_str(",\"content\":")
+        vaultir.chunk.push_json_str(mut out, h.content)
+        out.push_str(",\"scope\":")
+        vaultir.chunk.push_json_str(mut out, h.scope)
+        out.push_str(",\"source_id\":")
+        vaultir.chunk.push_json_str(mut out, h.source_id)
+        out.push_str(",\"session_id\":")
+        vaultir.chunk.push_json_str(mut out, h.session_id)
+        out.push_str(",\"timestamp_secs\":")
+        out.push_u64(h.timestamp_secs)
+        out.push_str(",\"score_milli\":")
+        out.push_u64(h.score_milli)
+        out.push_str(",\"vec_cosine_milli\":")
+        if h.vec_cosine_milli < 0 {
+            out.push_byte('-')
+            out.push_u64((0 - h.vec_cosine_milli).to_u64())
+        } else {
+            out.push_u64(h.vec_cosine_milli.to_u64())
+        }
+        out.push_str(",\"graph_boost_milli\":")
+        out.push_u64(h.graph_boost_milli)
+        out.push_byte('}')
+    }
+    out.push_str("],\"ctxir_memory_slices\":[")
+    for i in 0..b.ctxir_memory_slices.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(b.ctxir_memory_slices[i])
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let raw = std.bytes.of_str(s)
+    let v = raw.view_of()
+    let out = std.bytes.Bytes.with_capacity(v.len())
+    for i in 0..v.len() {
+        let b = v[i]
+        out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b })
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Automatically extract lightweight entity tags (capitalized proper nouns, project codes like `ZapD-S4`,
+/// and snake_case symbols) when caller doesn't supply explicit entities.
+pub fn extract_auto_entities(text: str) -> Vec<str> {
+    let raw = std.bytes.of_str(text)
+    let v = raw.view_of()
+    let n = v.len()
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < n {
+        let b = v[i]
+        let is_start = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+        if !is_start {
+            i += 1
+            continue
+        }
+        let start = i
+        let has_upper = b >= 'A' && b <= 'Z'
+        let has_special = false
+        while i < n {
+            let c = v[i]
+            let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+            if !ok { break }
+            if c == '_' || c == '-' { has_special = true }
+            i += 1
+        }
+        let len = i - start
+        if len >= 4 && ((has_upper && start > 0) || has_special) {
+            let buf = std.bytes.Bytes.with_capacity(len)
+            buf.push_bytes(v[start..i])
+            let norm = ascii_lower_str(buf.to_str() ?? "")
+            if seen.insert(norm.clone()) {
+                out.push(norm)
+                if out.len() >= 16 { break }
+            }
+        }
+    }
+    out
+}
+
+priv fn index_record_entities(mut v: VaultEngine, doc_idx: u64, entities: [str]) {
+    for i in 0..entities.len() {
+        let e = ascii_lower_str(entities[i].trim())
+        if e.is_empty() { continue }
+        let list = v.entity_to_docs.get_cloned(e) ?? []
+        let exists = for k in 0..list.len() {
+            if list[k] == doc_idx { break true }
+        } else {
+            false
+        }
+        if !exists {
+            list.push(doc_idx)
+            v.entity_to_docs.insert(e, move list)
+        }
+    }
+}
+
+/// Idempotently upsert a memory record (BLAKE3 deduplicated by `(scope, source_id, content)`).
+/// Returns `(chunk_id, is_new_record)`.
+pub fn VaultEngine.upsert(mut v: VaultEngine, input: MemoryInput) -> (str, bool) {
+    let norm = vaultir.chunk.normalize_text(input.content)
+    let cid = vaultir.chunk.compute_chunk_id(input.scope, input.source_id, norm)
+
+    if v.id_to_idx.get_cloned(cid) is .Some(existing_idx) {
+        // Reactivate if previously soft-deleted and refresh timestamp/importance
+        v.records[existing_idx].deleted = false
+        if input.timestamp_secs > v.records[existing_idx].timestamp_secs {
+            v.records[existing_idx].timestamp_secs = input.timestamp_secs
+        }
+        return (cid, false)
+    }
+
+    let vec_i8: Vec<i8> = match input.custom_vec_i8 {
+        .Some(cv) => cv.clone()
+        .None => vaultir.vector.embed_text_128_i8(norm)
+    }
+
+    let ents: Vec<str> = if input.entities.is_empty() {
+        extract_auto_entities(norm)
+    } else {
+        let cleaned: Vec<str> = []
+        for i in 0..input.entities.len() {
+            let e = ascii_lower_str(input.entities[i].trim())
+            if !e.is_empty() { cleaned.push(e) }
+        }
+        cleaned
+    }
+
+    let doc_idx = v.records.len()
+    v.records.push(MemoryRecord {
+        id: cid.clone()
+        content: norm.clone()
+        scope: input.scope.clone()
+        source_id: input.source_id.clone()
+        session_id: input.session_id.clone()
+        timestamp_secs: input.timestamp_secs
+        ttl_secs: input.ttl_secs
+        importance_milli: std.num.clamp(input.importance_milli, 1u32, 1000u32)
+        entities: ents.clone()
+        vector_i8: vec_i8
+        deleted: false
+    })
+    v.id_to_idx.insert(cid.clone(), doc_idx)
+    v.bm25.add_document(doc_idx, norm)
+    index_record_entities(mut v, doc_idx, ents)
+    (cid, true)
+}
+
+@derive(Eq, Show)
+pub struct IngestDocRequest {
+    pub source_id: str
+    pub scope: str
+    pub session_id: str
+    pub raw_text: str
+    pub timestamp_secs: u64
+    pub max_chunk_bytes: u64
+    pub overlap_bytes: u64
+}
+
+/// Chunk and ingest a raw document or code file cleanly into VaultIR.
+pub fn VaultEngine.ingest_document(mut v: VaultEngine, req: IngestDocRequest) -> Vec<str> {
+    let chunks = vaultir.chunk.chunk_text(req.source_id, req.scope, req.raw_text, req.max_chunk_bytes, req.overlap_bytes)
+    let ids: Vec<str> = Vec.with_capacity(chunks.len())
+    for i in 0..chunks.len() {
+        let (cid, _) = v.upsert(MemoryInput {
+            content: chunks[i].content.clone()
+            scope: req.scope.clone()
+            source_id: req.source_id.clone()
+            session_id: req.session_id.clone()
+            timestamp_secs: req.timestamp_secs
+            ttl_secs: 0
+            importance_milli: 500
+            entities: []
+            custom_vec_i8: .None
+        })
+        ids.push(cid)
+    }
+    ids
+}
+
+pub fn VaultEngine.forget(mut v: VaultEngine, id: str) -> bool {
+    if v.id_to_idx.get_cloned(id) is .Some(idx) {
+        if !v.records[idx].deleted {
+            v.records[idx].deleted = true
+            return true
+        }
+    }
+    false
+}
+
+pub fn VaultEngine.prune_expired(mut v: VaultEngine, now_secs: u64) -> u64 {
+    let pruned: u64 = 0
+    for i in 0..v.records.len() {
+        let r = v.records[i]
+        if !r.deleted && r.ttl_secs > 0 && now_secs > r.timestamp_secs + r.ttl_secs {
+            v.records[i].deleted = true
+            pruned += 1
+        }
+    }
+    pruned
+}
+
+@derive(Copy, Eq, Show)
+priv struct VecCandidate {
+    doc_idx: u64
+    cosine_milli: i32
+}
+
+@derive(Copy, Eq, Show)
+priv struct FusedCandidate {
+    doc_idx: u64
+    score_milli: u64
+    vec_cosine_milli: i32
+    graph_boost_milli: u64
+}
+
+priv struct IdBlockPair {
+    id: str
+    canon_json: str
+}
+
+/// Temporal recency multiplier in milli-units (`[400..1000]`): smooth hyperbolic half-life decay
+/// so fresh memories edge out stale ones without completely erasing evergreen historical facts.
+priv fn temporal_recency_milli(doc_ts: u64, now_secs: u64, half_life_secs: u64) -> u64 {
+    if now_secs == 0 || doc_ts == 0 || doc_ts >= now_secs || half_life_secs == 0 {
+        return 1000
+    }
+    let age = now_secs - doc_ts
+    // 400 + 600 * half_life / (half_life + age)
+    400 + (600 * half_life_secs) / (half_life_secs + age)
+}
+
+/// Hybrid Reciprocal Rank Fusion search combining:
+///   1. Code-aware Okapi BM25 full-text ranking
+///   2. Int8 quantized cosine vector similarity
+///   3. 1-hop entity-graph expansion linking multi-session episodic memories
+///   4. Temporal half-life recency & importance weighting
+///   5. Deterministic `id`-sorted `ctxir` MemorySlice bundle emission (KV-cache-safe!)
+pub fn VaultEngine.search(mut v: VaultEngine, q: SearchQuery) -> SearchBundle {
+    v.total_searches += 1
+    let top_k = std.num.max(1u64, q.top_k)
+    let pool_k = std.num.max(top_k * 4, 20u64)
+
+    // 1. BM25 retrieval
+    let bm25_hits = v.bm25.search(q.text, pool_k)
+    let bm25_rank: Map<u64, u64> = Map.new()
+    for i in 0..bm25_hits.len() {
+        bm25_rank.insert(bm25_hits[i].doc_idx, i + 1)
+    }
+
+    // 2. Int8 Cosine Vector retrieval
+    let q_vec: Vec<i8> = match q.query_vec_i8 {
+        .Some(qv) => qv.clone()
+        .None => vaultir.vector.embed_text_128_i8(q.text)
+    }
+    let vec_cands: Vec<VecCandidate> = []
+    let cos_by_doc: Map<u64, i32> = Map.new()
+    for i in 0..v.records.len() {
+        let rec = v.records[i]
+        if rec.deleted { continue }
+        if rec.ttl_secs > 0 && q.now_secs > 0 && q.now_secs > rec.timestamp_secs + rec.ttl_secs { continue }
+        if q.scope_filter is .Some(sf) && rec.scope != sf { continue }
+
+        let cos = vaultir.vector.cosine_i8_milli(q_vec, rec.vector_i8)
+        cos_by_doc.insert(i, cos)
+        if cos > 50 {
+            vec_cands.push(VecCandidate { doc_idx: i, cosine_milli: cos })
+        }
+    }
+    vec_cands.sort_by { a, b =>
+        if a.cosine_milli > b.cosine_milli {
+            .Less
+        } else if a.cosine_milli < b.cosine_milli {
+            .Greater
+        } else {
+            a.doc_idx.cmp(b.doc_idx)
+        }
+    }
+    let vec_rank: Map<u64, u64> = Map.new()
+    let vec_limit = std.num.min(vec_cands.len(), pool_k)
+    for i in 0..vec_limit {
+        vec_rank.insert(vec_cands[i].doc_idx, i + 1)
+    }
+
+    // 3. Entity-Graph 1-Hop Multi-Session Expansion from top seed hits & query entities
+    let graph_boost: Map<u64, u64> = Map.new()
+    if q.expand_graph {
+        let seed_entities: Set<str> = Set.new()
+        let q_ents = extract_auto_entities(q.text)
+        for i in 0..q_ents.len() { let _ = seed_entities.insert(q_ents[i].clone()) }
+        let q_toks = vaultir.bm25.tokenize_code_and_text(q.text)
+        for i in 0..q_toks.len() {
+            if v.entity_to_docs.get_view(q_toks[i]) is .Some(_) {
+                let _ = seed_entities.insert(q_toks[i].clone())
+            }
+        }
+        // Pull entities from top 3 BM25 seeds to link cross-session facts
+        let seed_n = std.num.min(bm25_hits.len(), 3u64)
+        for i in 0..seed_n {
+            let d = bm25_hits[i].doc_idx
+            if d < v.records.len() {
+                for ei in 0..v.records[d].entities.len() {
+                    let _ = seed_entities.insert(v.records[d].entities[ei].clone())
+                }
+            }
+        }
+        // Accumulate entity-link boosts across neighbor documents
+        for i in 0..v.records.len() {
+            let rec = v.records[i]
+            if rec.deleted { continue }
+            let shared: u64 = 0
+            for ei in 0..rec.entities.len() {
+                if seed_entities.contains(rec.entities[ei]) {
+                    shared += 1
+                }
+            }
+            if shared > 0 {
+                let boost = std.num.min(400u64, shared * 120)
+                graph_boost.insert(i, boost)
+            }
+        }
+    }
+
+    // 4. Fuse all candidate docs via RRF (k=60) + temporal recency + importance + entity graph boost
+    let fused: Vec<FusedCandidate> = []
+    for i in 0..v.records.len() {
+        let rec = v.records[i]
+        if rec.deleted { continue }
+        if rec.ttl_secs > 0 && q.now_secs > 0 && q.now_secs > rec.timestamp_secs + rec.ttl_secs { continue }
+        if q.scope_filter is .Some(sf) && rec.scope != sf { continue }
+
+        let r_bm25 = bm25_rank.get_cloned(i)
+        let r_vec = vec_rank.get_cloned(i)
+        let g_boost = graph_boost.get_cloned(i) ?? 0
+        if r_bm25 is .None && r_vec is .None && g_boost == 0 {
+            continue
+        }
+
+        // Scaled RRF score (milli-units, RRF constant k = 60 -> max single-channel = 1000)
+        let bm25_rrf: u64 = match r_bm25 {
+            .Some(rk) => 61_000 / (60 + rk)
+            .None => 0
+        }
+        let vec_rrf: u64 = match r_vec {
+            .Some(rk) => 61_000 / (60 + rk)
+            .None => 0
+        }
+        let base_score = bm25_rrf + vec_rrf + g_boost
+        let recency = temporal_recency_milli(rec.timestamp_secs, q.now_secs, q.half_life_secs)
+        let imp = 750 + (rec.importance_milli.to_u64() / 4)
+        let final_score = (base_score * recency) / 1000
+        let weighted = (final_score * imp) / 1000
+        let cos = cos_by_doc.get_cloned(i) ?? 0
+
+        fused.push(FusedCandidate {
+            doc_idx: i
+            score_milli: weighted
+            vec_cosine_milli: cos
+            graph_boost_milli: g_boost
+        })
+    }
+
+    fused.sort_by { a, b =>
+        if a.score_milli > b.score_milli {
+            .Less
+        } else if a.score_milli < b.score_milli {
+            .Greater
+        } else {
+            v.records[a.doc_idx].id.cmp(v.records[b.doc_idx].id)
+        }
+    }
+
+    let take_n = std.num.min(fused.len(), top_k)
+    let hits: Vec<SearchHit> = Vec.with_capacity(take_n)
+    let id_blocks: Vec<IdBlockPair> = Vec.with_capacity(take_n)
+
+    for i in 0..take_n {
+        let fc = fused[i]
+        let rec = v.records[fc.doc_idx]
+        hits.push(SearchHit {
+            id: rec.id.clone()
+            content: rec.content.clone()
+            scope: rec.scope.clone()
+            source_id: rec.source_id.clone()
+            session_id: rec.session_id.clone()
+            timestamp_secs: rec.timestamp_secs
+            score_milli: fc.score_milli
+            vec_cosine_milli: fc.vec_cosine_milli
+            graph_boost_milli: fc.graph_boost_milli
+        })
+        let meta = vaultir.chunk.MemorySliceMeta { id: rec.id.clone(), source_id: rec.source_id.clone(), scope: rec.scope.clone() }
+        let canon = vaultir.chunk.format_ctxir_memory_block(meta, rec.content)
+        id_blocks.push(IdBlockPair { id: rec.id.clone(), canon_json: canon })
+    }
+
+    // Sort ctxir MemorySlice blocks strictly by `id` (ctxir MemoryOrdering::SortById) so KV caches never bust!
+    id_blocks.sort_by { a, b => a.id.cmp(b.id) }
+    let ctxir_slices: Vec<str> = Vec.with_capacity(id_blocks.len())
+    for i in 0..id_blocks.len() {
+        ctxir_slices.push(id_blocks[i].canon_json.clone())
+    }
+    let ctxir_hash = vaultir.chunk.compute_ctxir_memory_prefix_hash(ctxir_slices)
+
+    SearchBundle {
+        hits
+        ctxir_memory_slices: ctxir_slices
+        ctxir_prefix_hash: ctxir_hash
+    }
+}
+
+// ============================================================================
+// BLAKE3-Authenticated Binary Persistence (`*.vir` v1 Format)
+// ============================================================================
+
+priv fn push_len_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8)
+        | (b[off + 2].to_u32() << 16)
+        | (b[off + 3].to_u32() << 24)
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4).to_u64() << 32)
+}
+
+priv fn read_len_str(b: [u8], mut off: u64, limit: u64) -> str fails { VaultError } {
+    if off + 4 > limit { fail .TruncatedPayload }
+    let slen = read_u32_le(b, off).to_u64()
+    off += 4
+    if off + slen > limit { fail .TruncatedPayload }
+    let s = std.text.from_utf8_slice(b[off..(off + slen)]) catch {
+        std.Malformed { .. } => fail .MalformedUtf8
+    }
+    off += slen
+    s
+}
+
+/// Serialize all active records of a `VaultEngine` into a BLAKE3-authenticated `.vir` binary buffer.
+pub fn serialize_vault(v: VaultEngine) -> std.bytes.Bytes {
+    let active_indices: Vec<u64> = []
+    for i in 0..v.records.len() {
+        if !v.records[i].deleted {
+            active_indices.push(i)
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(64 + active_indices.len() * 256)
+    out.push_str("VIR1")
+    out.push_u32_le(1)
+    out.push_u64_le(active_indices.len())
+
+    for k in 0..active_indices.len() {
+        let r = v.records[active_indices[k]]
+        push_len_str(mut out, r.content)
+        push_len_str(mut out, r.scope)
+        push_len_str(mut out, r.source_id)
+        push_len_str(mut out, r.session_id)
+        out.push_u64_le(r.timestamp_secs)
+        out.push_u64_le(r.ttl_secs)
+        out.push_u32_le(r.importance_milli)
+        out.push_u32_le(r.entities.len().to_u32())
+        for ei in 0..r.entities.len() {
+            push_len_str(mut out, r.entities[ei])
+        }
+        out.push_u32_le(r.vector_i8.len().to_u32())
+        for vi in 0..r.vector_i8.len() {
+            out.push_byte(r.vector_i8[vi].to_u8())
+        }
+    }
+
+    let digest: [u8; 32] = std.hash.blake3(out.view_of())
+    for i in 0..32 {
+        out.push_byte(digest[i])
+    }
+    out
+}
+
+/// Parse and cryptographically verify a `.vir` binary buffer via its trailing BLAKE3-256 digest,
+/// rebuilding a ready-to-query `VaultEngine` (BM25 + int8 vectors + entity graph).
+pub fn deserialize_vault(raw: [u8]) -> VaultEngine fails { VaultError } {
+    if raw.len() < 48 { fail .TooShort }
+    if raw[0] != 'V' || raw[1] != 'I' || raw[2] != 'R' || raw[3] != '1' { fail .BadMagic }
+    let ver = read_u32_le(raw, 4)
+    if ver != 1 { fail .UnsupportedVersion { version: ver } }
+
+    let payload_end = raw.len() - 32
+    let computed: [u8; 32] = std.hash.blake3(raw[0..payload_end])
+    for i in 0..32 {
+        if raw[payload_end + i] != computed[i] {
+            fail .ChecksumMismatch
+        }
+    }
+
+    let count = read_u64_le(raw, 8)
+    let off: u64 = 16
+    let eng = VaultEngine.new()
+
+    for _i in 0..count {
+        let content = read_len_str(raw, mut off, payload_end)?
+        let scope = read_len_str(raw, mut off, payload_end)?
+        let source_id = read_len_str(raw, mut off, payload_end)?
+        let session_id = read_len_str(raw, mut off, payload_end)?
+        if off + 24 > payload_end { fail .TruncatedPayload }
+        let ts = read_u64_le(raw, off)
+        off += 8
+        let ttl = read_u64_le(raw, off)
+        off += 8
+        let imp = read_u32_le(raw, off)
+        off += 4
+        let n_ent = read_u32_le(raw, off).to_u64()
+        off += 4
+        let ents: Vec<str> = Vec.with_capacity(n_ent)
+        for _e in 0..n_ent {
+            ents.push(read_len_str(raw, mut off, payload_end)?)
+        }
+        if off + 4 > payload_end { fail .TruncatedPayload }
+        let n_vec = read_u32_le(raw, off).to_u64()
+        off += 4
+        if off + n_vec > payload_end { fail .TruncatedPayload }
+        let vec_i8: Vec<i8> = Vec.with_capacity(n_vec)
+        for _vi in 0..n_vec {
+            vec_i8.push(raw[off].to_i8())
+            off += 1
+        }
+        let _ = eng.upsert(MemoryInput {
+            content
+            scope
+            source_id
+            session_id
+            timestamp_secs: ts
+            ttl_secs: ttl
+            importance_milli: imp
+            entities: ents
+            custom_vec_i8: .Some(vec_i8)
+        })
+    }
+    eng
+}
+
+pub fn save_vault_file(v: VaultEngine, path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = serialize_vault(v)
+    let view = buf.view_of()
+    let vec_bytes: Vec<u8> = Vec.with_capacity(view.len())
+    for i in 0..view.len() { vec_bytes.push(view[i]) }
+    std.sys.Fs.write(path, vec_bytes)?
+    view.len()
+}
+
+pub fn load_vault_file(path: str) -> VaultEngine needs { std.sys.Fs } fails { std.sys.IoError, VaultError } {
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    std.sys.Fs.read_into(path, mut raw)?
+    deserialize_vault(raw.view_of())?
+}

@@ -1,0 +1,13 @@
+dist/
+.blood/
+__pycache__/
+*.pyc
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.so
+*.dylib
+*.vir
+*.egg-info/

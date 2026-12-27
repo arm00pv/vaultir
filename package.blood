@@ -1,0 +1,15 @@
+Package {
+    name: "vaultir"
+    version: "0.1.0"
+    entry: "vaultir.cli.main"
+    ffi: Ffi { symbols: ["vaultir_*"] }
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+    windows: Windows {
+        product: "VaultIR"
+        description: "Zero-Dependency Hybrid Vector + BM25 + Temporal Episodic Memory Engine (Native Blood)"
+        company: "arm00pv"
+        copyright: "Apache-2.0"
+    }
+}

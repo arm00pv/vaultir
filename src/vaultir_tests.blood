@@ -1,0 +1,167 @@
+namespace vaultir.tests
+
+test "chunk: UTF-8 safe overlapping chunker never splits multi-byte codepoints" {
+    let sample = "Line 1: ZapD ⚡ achieves τ → 6.55x lossless.\nLine 2: Café 日本語 UTF-8 boundaries stay intact.\nLine 3: VaultIR emits ctxir MemorySlices deterministically."
+    let chunks = vaultir.chunk.chunk_text("doc.md", "workspace", sample, 72, 16)
+    assert chunks.len() >= 2
+    for i in 0..chunks.len() {
+        let _ = std.text.from_utf8_slice(std.bytes.of_str(chunks[i].content))?
+        assert chunks[i].chunk_id.len() == 24
+    }
+}
+
+test "verify: property proof of utf8_safe_prefix_len never splitting any UTF-8 scalar" {
+    verify.property(seed: 3001, trials: 150) { mut t =>
+        let sample = "VaultIR ⚡ BM25 + int8 → café 日本語 100% safe"
+        let raw = std.bytes.of_str(sample)
+        let cut = t.uint_span(0, raw.len())
+        let safe = vaultir.chunk.utf8_safe_prefix_len(raw.view_of()[0..cut])
+        if safe > cut { return false }
+        let check = try std.text.from_utf8_slice(raw.view_of()[0..safe])
+        check.is_ok()
+    }
+}
+
+test "bm25: splits camelCase and snake_case code symbols accurately" {
+    let toks = vaultir.bm25.tokenize_code_and_text("verifyGreedy_lossless src/controller.blood")
+    assert toks.len() >= 6
+    let idx = vaultir.bm25.Bm25Index.new()
+    idx.add_document(0, "pub fn verify_greedy_lossless computes next_kv_len rollback")
+    idx.add_document(1, "The quick brown fox jumps over the lazy dog")
+    let hits = idx.search("verifyGreedy rollback", 2)
+    assert hits.len() == 1 && hits[0].doc_idx == 0 && hits[0].score > 0.0
+}
+
+test "vector: f32->int8 quantization and built-in 128-D semantic embedder" {
+    let q = vaultir.vector.quantize_f32_to_i8([1.0f32, -0.5f32, 0.25f32, 0.0f32])
+    assert q.len() == 4 && q[0] == 127 && q[3] == 0
+    assert vaultir.vector.cosine_i8_milli(q, q) == 1000
+
+    let v1 = vaultir.vector.embed_text_128_i8("Northstar Lab GPU-Node-9 budget for ZapD speculative decoder")
+    let v2 = vaultir.vector.embed_text_128_i8("Northstar Lab GPU-Node-9 ZapD budget")
+    let v3 = vaultir.vector.embed_text_128_i8("Banana pancake breakfast recipe with maple syrup")
+    let sim_close = vaultir.vector.cosine_i8_milli(v1, v2)
+    let sim_far = vaultir.vector.cosine_i8_milli(v1, v3)
+    assert sim_close > sim_far && sim_close > 300
+}
+
+test "verify: property proof of int8 cosine symmetry, bounds, and self-similarity" {
+    verify.property(seed: 3002, trials: 150) { mut t =>
+        let dim = t.uint_span(4, 32)
+        let a: Vec<i8> = Vec.with_capacity(dim)
+        let b: Vec<i8> = Vec.with_capacity(dim)
+        let nonzero = false
+        for _i in 0..dim {
+            let av = (t.uint_span(0, 200).to_i64() - 100).to_i8()
+            let bv = (t.uint_span(0, 200).to_i64() - 100).to_i8()
+            if av != 0 { nonzero = true }
+            a.push(av)
+            b.push(bv)
+        }
+        let ab = vaultir.vector.cosine_i8_milli(a, b)
+        let ba = vaultir.vector.cosine_i8_milli(b, a)
+        if ab != ba { return false }
+        if ab < -1000 || ab > 1000 { return false }
+        if nonzero && vaultir.vector.cosine_i8_milli(a, a) < 990 { return false }
+        true
+    }
+}
+
+test "engine: hybrid RRF search, TTL expiration, and deterministic ctxir SortById prefix hash" {
+    // Insert identical memories in OPPOSITE order across two engines -> ctxir_prefix_hash MUST match!
+    let e1 = vaultir.engine.VaultEngine.new()
+    let e2 = vaultir.engine.VaultEngine.new()
+
+    let m_a = vaultir.engine.MemoryInput {
+        content: "Session 1: Dr. Rivera launched Northstar Lab project Alpha."
+        scope: "locomo", source_id: "s1", session_id: "s1", timestamp_secs: 1000, importance_milli: 700
+    }
+    let m_b = vaultir.engine.MemoryInput {
+        content: "Session 9: Dr. Rivera finalized Northstar Lab budget $2550."
+        scope: "locomo", source_id: "s9", session_id: "s9", timestamp_secs: 2000, importance_milli: 900
+    }
+    let m_exp = vaultir.engine.MemoryInput {
+        content: "Temporary Northstar Lab scratch note expiring soon."
+        scope: "locomo", source_id: "tmp", session_id: "tmp", timestamp_secs: 1000, ttl_secs: 100
+    }
+
+    let _ = e1.upsert(m_a)
+    let _ = e1.upsert(m_b)
+    let _ = e1.upsert(m_exp)
+
+    let _ = e2.upsert(m_b)
+    let _ = e2.upsert(m_a)
+
+    // At now_secs = 2500, `m_exp` is expired (1000 + 100 < 2500) so both engines return the exact same 2 MemorySlices!
+    let r1 = e1.search(vaultir.engine.SearchQuery { text: "Northstar Lab Rivera", now_secs: 2500, top_k: 5 })
+    let r2 = e2.search(vaultir.engine.SearchQuery { text: "Northstar Lab Rivera", now_secs: 2500, top_k: 5 })
+    assert r1.hits.len() == 2 && r2.hits.len() == 2
+    assert r1.ctxir_prefix_hash == r2.ctxir_prefix_hash
+    assert e1.prune_expired(2500) == 1
+}
+
+test "verify: property proof of .vir binary persistence round-trip and single-bit BLAKE3 tamper detection" {
+    verify.property(seed: 3003, trials: 100) { mut t =>
+        let eng = vaultir.engine.VaultEngine.new()
+        let n = t.uint_span(1, 5)
+        for i in 0..n {
+            let val = t.uint_span(10, 9999)
+            let _ = eng.upsert(vaultir.engine.MemoryInput {
+                content: "Episode ${i}: Project Northstar-${val} checkpoint verified."
+                scope: "test"
+                source_id: "src-${i}"
+                session_id: "s-${i}"
+                timestamp_secs: 1000 + i * 60
+            })
+        }
+        let blob = vaultir.engine.serialize_vault(eng)
+        let v = blob.view_of()
+        let ok_res = try vaultir.engine.deserialize_vault(v)
+        let restored_ok = match ok_res {
+            .Ok(r) => r.stats().active_records == eng.stats().active_records
+            .Err(_) => false
+        }
+        if !restored_ok { return false }
+
+        let flip = t.uint_span(16, v.len() - 1)
+        let bad = std.bytes.Bytes.with_capacity(v.len())
+        for i in 0..v.len() {
+            if i == flip { bad.push_byte(v[i] ^ 0x20) } else { bad.push_byte(v[i]) }
+        }
+        let bad_res = try vaultir.engine.deserialize_vault(bad.view_of())
+        bad_res is .Err(vaultir.engine.VaultError.ChecksumMismatch)
+    }
+}
+
+test "mcp + server: JSON-RPC 2.0 MCP tools and HTTP endpoints work end-to-end" {
+    let eng = vaultir.engine.VaultEngine.new()
+
+    // MCP initialize & tools/list
+    let init = vaultir.mcp.handle_mcp_line(mut eng, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}")
+    assert init is .Some(s) && s.contains("\"name\":\"vaultir\"")
+    let lst = vaultir.mcp.handle_mcp_line(mut eng, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+    assert lst is .Some(s) && s.contains("vault_remember") && s.contains("vault_search")
+
+    // MCP vault_remember & vault_search
+    let rem = vaultir.mcp.handle_mcp_line(
+        mut eng,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"vault_remember\",\"arguments\":{\"content\":\"VaultIR stores memories with BLAKE3 integrity.\",\"scope\":\"dev\"}}}",
+    )
+    assert rem is .Some(s) && s.contains("created")
+
+    let srch = vaultir.mcp.handle_mcp_line(
+        mut eng,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"vault_search\",\"arguments\":{\"query\":\"BLAKE3 integrity\",\"top_k\":3}}}",
+    )
+    assert srch is .Some(s) && s.contains("ctxir_prefix_hash")
+
+    // HTTP router endpoints
+    let h = vaultir.server.handle_request(mut eng, "GET", "/health", "")
+    assert h.status_code == 200 && h.body.contains("0.1.0")
+    let ui = vaultir.server.handle_request(mut eng, "GET", "/ui", "")
+    assert ui.status_code == 200 && ui.body.contains("VaultIR Memory Engine")
+    let hr = vaultir.server.handle_request(mut eng, "POST", "/v1/remember", "{\"content\":\"HTTP doc chunk test.\",\"scope\":\"http\"}")
+    assert hr.status_code == 200 && hr.body.contains("\"created\":true")
+    let hs = vaultir.server.handle_request(mut eng, "POST", "/v1/search", "{\"query\":\"HTTP doc chunk\",\"top_k\":2}")
+    assert hs.status_code == 200 && hs.body.contains("ctxir_memory_slices")
+}

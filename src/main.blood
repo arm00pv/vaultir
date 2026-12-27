@@ -1,0 +1,155 @@
+namespace vaultir.cli
+
+// Native Blood CLI for VaultIR (`vaultir.exe` / `vaultir`).
+// Commands:
+//   vaultir bench [--json]                        Run LoCoMo multi-session + code-symbol hybrid benchmark
+//   vaultir serve [--port 8792] [--vault F.vir]   Start HTTP/1.1 Keep-Alive server + /ui Memory Explorer
+//   vaultir mcp   [--vault F.vir]                 Start MCP (JSON-RPC 2.0 stdio) server for AI agents
+//   vaultir version                               Print version info
+//   vaultir help                                  Print usage
+
+priv fn print_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn has_flag(args: [str], flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag { return true }
+    }
+    false
+}
+
+priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError, vaultir.engine.VaultError } {
+    let eng = vaultir.engine.VaultEngine.new()
+
+    // Populate a realistic 12-session LoCoMo episodic memory + codebase workspace
+    let _ = eng.upsert(vaultir.engine.MemoryInput {
+        content: "Session 1: Alex met Dr. Rivera at Northstar Lab to launch project ZapD-S1 with budget $1,350 on GPU-Node-1."
+        scope: "locomo", source_id: "session-1", session_id: "s1", timestamp_secs: 1_700_000_000, importance_milli: 700
+    })
+    let _ = eng.upsert(vaultir.engine.MemoryInput {
+        content: "Session 4: Dr. Rivera moved Northstar Lab inference workloads to Blood native binaries on GPU-Node-4 ($1,800 budget)."
+        scope: "locomo", source_id: "session-4", session_id: "s4", timestamp_secs: 1_700_500_000, importance_milli: 800
+    })
+    let _ = eng.upsert(vaultir.engine.MemoryInput {
+        content: "Session 9: Northstar Lab finalized ZapD-S9 on GPU-Node-9 with $2,550 budget and achieved 6.55x lossless speedup."
+        scope: "locomo", source_id: "session-9", session_id: "s9", timestamp_secs: 1_701_000_000, importance_milli: 950
+    })
+    let _ = eng.upsert(vaultir.engine.MemoryInput {
+        content: "Code note: verify_greedy_lossless in src/controller.blood enforces rollback_len = draft_len - accepted and next_kv_len = prev_kv_len + emitted."
+        scope: "code", source_id: "src/controller.blood", session_id: "dev-1", timestamp_secs: 1_701_100_000, importance_milli: 900
+    })
+    let _ = eng.upsert(vaultir.engine.MemoryInput {
+        content: "Code note: PrefixDiffHealer in src/lint.blood relocates volatile timestamps and step counters to Stratum.Ephemeral."
+        scope: "code", source_id: "src/lint.blood", session_id: "dev-2", timestamp_secs: 1_701_200_000, importance_milli: 850
+    })
+
+    // Benchmark hybrid RRF queries
+    let q1 = eng.search(vaultir.engine.SearchQuery {
+        text: "Northstar Lab GPU-Node-9 ZapD budget"
+        now_secs: 1_701_250_000
+        top_k: 3
+    })
+    let q2 = eng.search(vaultir.engine.SearchQuery {
+        text: "verifyGreedy rollback next_kv_len"
+        scope_filter: .Some("code")
+        now_secs: 1_701_250_000
+        top_k: 2
+    })
+
+    // Verify BLAKE3-authenticated .vir serialization round-trip
+    let blob = vaultir.engine.serialize_vault(eng)
+    let restored = vaultir.engine.deserialize_vault(blob.view_of())?
+    let st = restored.stats()
+
+    if as_json {
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_str("{\"version\":\"0.1.0\",\"active_records\":")
+        out.push_u64(st.active_records)
+        out.push_str(",\"unique_entities\":")
+        out.push_u64(st.unique_entities)
+        out.push_str(",\"vir_bytes\":")
+        out.push_u64(blob.len())
+        out.push_str(",\"locomo_hits\":")
+        out.push_u64(q1.hits.len())
+        out.push_str(",\"code_hits\":")
+        out.push_u64(q2.hits.len())
+        out.push_str(",\"ctxir_prefix_hash\":")
+        vaultir.chunk.push_json_str(mut out, q1.ctxir_prefix_hash)
+        out.push_byte('}')
+        print_line(out.to_str() ?? "{}")?
+        return
+    }
+
+    print_line("VaultIR v0.1.0 (Blood Native) -- Hybrid Vector (int8) + BM25 + Episodic Graph Memory Engine")?
+    print_line("===========================================================================================")?
+    print_line("Indexed records   : ${st.active_records} | Entities: ${st.unique_entities} | BM25 terms: ${st.bm25_terms}")?
+    print_line("Binary .vir size  : ${blob.len()} bytes (BLAKE3-256 verified round-trip OK)")?
+    print_line("")?
+    print_line("Query 1 (LoCoMo Episodic + Temporal Graph): 'Northstar Lab GPU-Node-9 ZapD budget'")?
+    for i in 0..q1.hits.len() {
+        let h = q1.hits[i]
+        print_line("  #${i + 1} [score=${h.score_milli} cos=${h.vec_cosine_milli} graph=+${h.graph_boost_milli}] (${h.source_id}): ${h.content}")?
+    }
+    print_line("  ctxir MemorySlice prefix hash (SortById): ${q1.ctxir_prefix_hash}")?
+    print_line("")?
+    print_line("Query 2 (camelCase/snake_case Code Symbol): 'verifyGreedy rollback next_kv_len'")?
+    for i in 0..q2.hits.len() {
+        let h = q2.hits[i]
+        print_line("  #${i + 1} [score=${h.score_milli} cos=${h.vec_cosine_milli}] (${h.source_id}): ${h.content}")?
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let cmd: str = if args.len() > 0 { args[0] } else { "bench" }
+        let as_json = has_flag(args, "--json")
+        let res = try {
+            if cmd == "help" || cmd == "--help" || cmd == "-h" {
+                print_line("VaultIR v0.1.0 — Hybrid Vector (int8) + BM25 + Temporal Episodic Memory Engine (Native Blood)")?
+                print_line("")?
+                print_line("Usage: vaultir <command> [options]")?
+                print_line("")?
+                print_line("Commands:")?
+                print_line("  bench [--json]                       Run LoCoMo + code-symbol hybrid memory benchmark")?
+                print_line("  serve [--port 8792] [--vault F.vir]  Start HTTP/1.1 memory server + live /ui explorer")?
+                print_line("  mcp   [--vault F.vir]                Start MCP (JSON-RPC 2.0 stdio) server for AI agents")?
+                print_line("  version                              Print version info")?
+            } else if cmd == "version" || cmd == "--version" {
+                print_line("vaultir 0.1.0 (Blood native hybrid vector + BM25 + temporal episodic memory engine)")?
+            } else if cmd == "serve" {
+                let port: u16 = 8792
+                let vault_path: Option<str> = .None
+                let i: u64 = 1
+                while i < args.len() {
+                    if args[i] == "--port" && i + 1 < args.len() {
+                        port = (std.num.parse_u64(args[i + 1]) ?? 8792).to_u16()
+                        i += 2
+                    } else if args[i] == "--vault" && i + 1 < args.len() {
+                        vault_path = .Some(args[i + 1].clone())
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                vaultir.server.serve_http(port, vault_path)?
+            } else if cmd == "mcp" {
+                let vault_path: Option<str> = .None
+                if args.len() >= 3 && args[1] == "--vault" {
+                    vault_path = .Some(args[2].clone())
+                }
+                vaultir.mcp.run_mcp_stdio(vault_path)?
+            } else {
+                run_bench(as_json)?
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("vaultir error")
+                return 1
+            }
+        }
+        let _ = res
+        0
+    }
+}

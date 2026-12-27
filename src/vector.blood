@@ -1,0 +1,158 @@
+namespace vaultir.vector
+
+// Scalar-Quantized `int8` Vector Engine + Built-In 128-D Zero-Dependency Semantic Feature Hasher.
+//
+// Supports TWO modes seamlessly:
+//   1. External dense embeddings (f32 -> quantized int8, 4x RAM savings, >99% cosine fidelity)
+//      from Ollama (`nomic-embed-text`), OpenAI (`text-embedding-3`), BGE, or local models.
+//   2. Built-in 128-D zero-dependency semantic feature projection (word + char 3-gram + code
+//      symbol signed BLAKE3 projection -> int8), enabling immediate offline hybrid search
+//      even without running an embedding model!
+
+pub const DEFAULT_EMBED_DIM: u64 = 128
+
+/// Fast integer square root (`floor(sqrt(n))`) for exact zero-float cosine normalization.
+pub fn isqrt_u64(n: u64) -> u64 {
+    if n < 2 { return n }
+    let x = n
+    let y = (x + 1) / 2
+    while y < x {
+        x = y
+        y = (x + n / x) / 2
+    }
+    x
+}
+
+/// Quantize an arbitrary `f32` embedding vector into symmetric `i8` (`[-127..127]`) with 4x compression.
+pub fn quantize_f32_to_i8(src: [f32]) -> Vec<i8> {
+    let n = src.len()
+    let out: Vec<i8> = Vec.with_capacity(n)
+    if n == 0 { return out }
+
+    let max_abs: f64 = 0.0
+    for i in 0..n {
+        let v = src[i].to_f64()
+        let a = if v < 0.0 { -v } else { v }
+        if a > max_abs { max_abs = a }
+    }
+
+    if max_abs <= 1e-12 {
+        for _i in 0..n { out.push(0i8) }
+        return out
+    }
+
+    let scale = 127.0 / max_abs
+    for i in 0..n {
+        let scaled = src[i].to_f64() * scale
+        let rounded = if scaled >= 0.0 { scaled + 0.5 } else { scaled - 0.5 }
+        let clamped = if rounded > 127.0 {
+            127.0
+        } else if rounded < -127.0 {
+            -127.0
+        } else {
+            rounded
+        }
+        out.push(clamped.to_i8())
+    }
+    out
+}
+
+/// Exact integer `int8` cosine similarity in milli-units (`[-1000..1000]`).
+/// Mathematically symmetric (`cos(a, b) == cos(b, a)`), strictly bounded to `[-1000, 1000]`,
+/// and `cos(v, v) == 1000` for any non-zero vector!
+pub fn cosine_i8_milli(a: [i8], b: [i8]) -> i32 {
+    let n = std.num.min(a.len(), b.len())
+    if n == 0 { return 0 }
+
+    let dot: i64 = 0
+    let norm_a: u64 = 0
+    let norm_b: u64 = 0
+    for i in 0..n {
+        let ai = a[i].to_i64()
+        let bi = b[i].to_i64()
+        dot += ai * bi
+        norm_a += (ai * ai).to_u64()
+        norm_b += (bi * bi).to_u64()
+    }
+    if norm_a == 0 || norm_b == 0 {
+        return 0
+    }
+    let denom = isqrt_u64(norm_a) * isqrt_u64(norm_b)
+    if denom == 0 { return 0 }
+
+    let raw = (dot * 1000) / denom.to_i64()
+    if raw > 1000 {
+        1000
+    } else if raw < -1000 {
+        -1000
+    } else {
+        raw.to_i32()
+    }
+}
+
+priv fn hash_feature_bucket(prefix: [u8], feat: [u8], dim: u64) -> (u64, i32) {
+    let h = std.hash.Blake3.new()
+    h.update(prefix)
+    h.update(feat)
+    let d: [u8; 32] = h.finish()
+    let b0 = d[0].to_u64()
+    let b1 = d[1].to_u64() << 8
+    let bucket = (b0 | b1) % dim
+    let sign: i32 = if (d[2] & 1) == 0 { 1 } else { -1 }
+    (bucket, sign)
+}
+
+/// Zero-dependency 128-D signed random-projection semantic feature vector (`i8`).
+/// Combines code/prose word tokens (weight 4), word bigrams (weight 3), and character 3-grams
+/// (weight 1) so fuzzy spelling, morphological variants, and code symbols match closely!
+pub fn embed_text_128_i8(text: str) -> Vec<i8> {
+    let dim = DEFAULT_EMBED_DIM
+    let acc: Vec<i32> = Vec.filled(dim, 0)
+    let words = vaultir.bm25.tokenize_code_and_text(text)
+
+    for i in 0..words.len() {
+        let w = words[i]
+        let wb = std.bytes.of_str(w)
+        let wv = wb.view_of()
+
+        // 1. Word token feature (weight 4)
+        let (b1, s1) = hash_feature_bucket(b"w:", wv, dim)
+        acc[b1] += s1 * 4
+
+        // 2. Adjacent word bigram feature (weight 3)
+        if i + 1 < words.len() {
+            let bg = "${w}_${words[i + 1]}"
+            let bgb = std.bytes.of_str(bg)
+            let (b2, s2) = hash_feature_bucket(b"g:", bgb.view_of(), dim)
+            acc[b2] += s2 * 3
+        }
+
+        // 3. Character 3-grams inside each word for subword / typo / identifier stem similarity
+        if wv.len() >= 3 {
+            let lim = std.num.min(wv.len() - 2, 16u64)
+            for k in 0..lim {
+                let (b3, s3) = hash_feature_bucket(b"c:", wv[k..(k + 3)], dim)
+                acc[b3] += s3
+            }
+        }
+    }
+
+    let max_abs: i32 = 0
+    for i in 0..dim {
+        let v = acc[i]
+        let a = if v < 0 { -v } else { v }
+        if a > max_abs { max_abs = a }
+    }
+
+    let out: Vec<i8> = Vec.with_capacity(dim)
+    if max_abs == 0 {
+        for _i in 0..dim { out.push(0i8) }
+        return out
+    }
+    for i in 0..dim {
+        let scaled = (acc[i].to_i64() * 127) / max_abs.to_i64()
+        let clamped = if scaled > 127 { 127 } else if scaled < -127 { -127 } else { scaled }
+        out.push(clamped.to_i8())
+    }
+    out
+}
