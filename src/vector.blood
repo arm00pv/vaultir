@@ -67,7 +67,23 @@ pub fn cosine_i8_milli(a: [i8], b: [i8]) -> i32 {
     let dot: i64 = 0
     let norm_a: u64 = 0
     let norm_b: u64 = 0
-    for i in 0..n {
+    let chunks = n / 4
+    let idx: u64 = 0
+    for _c in 0..chunks {
+        let a0 = a[idx].to_i64()
+        let b0 = b[idx].to_i64()
+        let a1 = a[idx + 1].to_i64()
+        let b1 = b[idx + 1].to_i64()
+        let a2 = a[idx + 2].to_i64()
+        let b2 = b[idx + 2].to_i64()
+        let a3 = a[idx + 3].to_i64()
+        let b3 = b[idx + 3].to_i64()
+        dot += (a0 * b0) + (a1 * b1) + (a2 * b2) + (a3 * b3)
+        norm_a += ((a0 * a0) + (a1 * a1) + (a2 * a2) + (a3 * a3)).to_u64()
+        norm_b += ((b0 * b0) + (b1 * b1) + (b2 * b2) + (b3 * b3)).to_u64()
+        idx += 4
+    }
+    for i in idx..n {
         let ai = a[i].to_i64()
         let bi = b[i].to_i64()
         dot += ai * bi

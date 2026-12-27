@@ -11,6 +11,7 @@ pub struct EmbedConfig {
     pub host: str = "127.0.0.1"
     pub port: u16 = 11434
     pub model: str = "nomic-embed-text"
+    pub dimensions: u64 = 0
 }
 
 /// Parse the first dense embedding array from either Ollama (`/api/embed` -> `{"embeddings":[[...]]}`)
@@ -78,11 +79,15 @@ pub fn fetch_ollama_embedding_i8(cfg: EmbedConfig, text: str) -> Option<Vec<i8>>
     }
     defer std.sys.Net.close_quiet(move fd)
 
-    let body = std.bytes.Bytes.with_capacity(text.len() + 96)
+    let body = std.bytes.Bytes.with_capacity(text.len() + 128)
     body.push_str("{\"model\":")
     vaultir.chunk.push_json_str(mut body, cfg.model)
     body.push_str(",\"input\":")
     vaultir.chunk.push_json_str(mut body, text)
+    if cfg.dimensions > 0 {
+        body.push_str(",\"dimensions\":")
+        body.push_u64(cfg.dimensions)
+    }
     body.push_byte('}')
 
     let req = std.bytes.Bytes.with_capacity(body.len() + 192)
