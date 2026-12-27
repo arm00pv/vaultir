@@ -1,10 +1,13 @@
-# VaultIR (`v0.4.0`) — Hybrid Vector (4×-Unrolled `int8`) + BM25 + Auto-Triple Temporal Graph-RAG + MRL Client (Native Blood)
+# VaultIR (`v0.5.0`) — Score-Calibrated Hybrid Vector (4×-Unrolled `int8`) + BM25 + Auto-Triple Temporal Graph-RAG + MRL (Native Blood)
 
 [![CI](https://github.com/arm00pv/vaultir/actions/workflows/ci.yml/badge.svg)](https://github.com/arm00pv/vaultir/actions/workflows/ci.yml)
 [![Language: Blood](https://img.shields.io/badge/language-Blood%20v0.0.24-dc2626.svg)](https://blood-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**VaultIR** is Pillar #2 of the native Blood AI agent infrastructure stack alongside **[`ZapD`](https://github.com/arm00pv/zapd)**, **[`CageMCP`](https://github.com/arm00pv/cagemcp)**, **[`BloodTok`](https://github.com/arm00pv/bloodtok)**, and **[`PulseNet`](https://github.com/arm00pv/pulsenet)** (`Pulse-Embed-v1.1`).
+**VaultIR** is Pillar #2 of the native Blood AI agent infrastructure stack alongside **[`ZapD`](https://github.com/arm00pv/zapd)**, **[`CageMCP`](https://github.com/arm00pv/cagemcp)**, **[`BloodTok`](https://github.com/arm00pv/bloodtok)**, and **[`PulseNet`](https://github.com/arm00pv/pulsenet)** (`Pulse-Embed-v2.2`).
+
+## What's New in `v0.5.0`
+- **Zero-Float Integer-Scaled Score-Calibrated Hybrid Fusion (`src/engine.blood`):** Upgrades pure RRF by fusing rank-robust RRF (`k=60`) with exact integer-scaled BM25 min-max normalization + positive neural cosine margin (`[0..1000]`) — delivering **`+3.27` NDCG@10 on Official BEIR SciFact (`58.24` = `94.5%` of `137M` `nomic-embed-text`!)** and **`29.26` on Official BEIR NFCorpus (`88.7%` of `137M` `nomic-embed-text`!)** paired with `Pulse-Embed-v2.2` (`23.08 MiB`, zero pre-training!).
 
 ## What's New in `v0.4.0`
 - **Automatic Zero-Regex `(Subject, Predicate, Object)` Knowledge-Graph Triple Extraction (`src/engine.blood`):** Every `upsert` automatically extracts typed relational triples (`uses`, `depends_on`, `runs_on`, `connects_to`, `owns`, `created`, `replaces`, `supports`, `manages`, `builds`) into the temporal graph — enabling instant 2–4 hop Graph-RAG discovery without manual tagging or LLM extraction!

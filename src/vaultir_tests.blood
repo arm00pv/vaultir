@@ -157,7 +157,7 @@ test "mcp + server: JSON-RPC 2.0 MCP tools and HTTP endpoints work end-to-end" {
 
     // HTTP router endpoints
     let h = vaultir.server.handle_request(mut eng, "GET", "/health", "")
-    assert h.status_code == 200 && h.body.contains("0.4.0")
+    assert h.status_code == 200 && h.body.contains("0.5.0")
     let ui = vaultir.server.handle_request(mut eng, "GET", "/ui", "")
     assert ui.status_code == 200 && ui.body.contains("VaultIR Memory Engine")
     let hr = vaultir.server.handle_request(mut eng, "POST", "/v1/remember", "{\"content\":\"HTTP doc chunk test.\",\"scope\":\"http\"}")
@@ -235,4 +235,32 @@ test "typed temporal Graph-RAG multi-hop traversal + HTTP router + .vir v2 BLAKE
     assert eng2.stats().graph_triples >= 2
     let auto_h2 = eng2.query_graph("Pulse-Embed", 2)
     assert auto_h2.len() >= 2
+}
+
+test "search: score-calibrated hybrid fusion favors decisive neural cosine margin over flat noise" {
+    let eng = vaultir.engine.VaultEngine.new()
+    let _ = eng.upsert(vaultir.engine.MemoryInput {
+        content: "Aspirin prevents myocardial infarction in cardiovascular trials."
+        source_id: "cardio.txt"
+        custom_vec_i8: .Some([120i8, 10i8, 0i8, 0i8])
+    })
+    let _ = eng.upsert(vaultir.engine.MemoryInput {
+        content: "General clinical trial protocol overview and enrollment schedule."
+        source_id: "generic.txt"
+        custom_vec_i8: .Some([20i8, 100i8, 0i8, 0i8])
+    })
+    let _ = eng.upsert(vaultir.engine.MemoryInput {
+        content: "Unrelated astrophysics paper on neutron stars."
+        source_id: "astro.txt"
+        custom_vec_i8: .Some([0i8, 0i8, 120i8, 0i8])
+    })
+    let res = eng.search(vaultir.engine.SearchQuery {
+        text: "clinical trial heart attack prevention"
+        top_k: 2
+        query_vec_i8: .Some([120i8, 10i8, 0i8, 0i8])
+        expand_graph: false
+    })
+    assert res.hits.len() == 2
+    assert res.hits[0].source_id == "cardio.txt"
+    assert res.hits[0].score_milli > res.hits[1].score_milli
 }
