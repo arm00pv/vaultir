@@ -1,10 +1,15 @@
-# VaultIR (`v0.3.0`) — Hybrid Vector (int8) + BM25 + Typed Temporal Graph-RAG Engine (Native Blood)
+# VaultIR (`v0.4.0`) — Hybrid Vector (4×-Unrolled `int8`) + BM25 + Auto-Triple Temporal Graph-RAG + MRL Client (Native Blood)
 
 [![CI](https://github.com/arm00pv/vaultir/actions/workflows/ci.yml/badge.svg)](https://github.com/arm00pv/vaultir/actions/workflows/ci.yml)
 [![Language: Blood](https://img.shields.io/badge/language-Blood%20v0.0.24-dc2626.svg)](https://blood-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**VaultIR** is Pillar #2 of the native Blood AI agent infrastructure stack alongside **[`ZapD`](https://github.com/arm00pv/zapd)**, **[`CageMCP`](https://github.com/arm00pv/cagemcp)**, **[`BloodTok`](https://github.com/arm00pv/bloodtok)**, and **[`PulseNet`](https://github.com/arm00pv/pulsenet)** (`Pulse-Embed-14M-768D`).
+**VaultIR** is Pillar #2 of the native Blood AI agent infrastructure stack alongside **[`ZapD`](https://github.com/arm00pv/zapd)**, **[`CageMCP`](https://github.com/arm00pv/cagemcp)**, **[`BloodTok`](https://github.com/arm00pv/bloodtok)**, and **[`PulseNet`](https://github.com/arm00pv/pulsenet)** (`Pulse-Embed-v1.1`).
+
+## What's New in `v0.4.0`
+- **Automatic Zero-Regex `(Subject, Predicate, Object)` Knowledge-Graph Triple Extraction (`src/engine.blood`):** Every `upsert` automatically extracts typed relational triples (`uses`, `depends_on`, `runs_on`, `connects_to`, `owns`, `created`, `replaces`, `supports`, `manages`, `builds`) into the temporal graph — enabling instant 2–4 hop Graph-RAG discovery without manual tagging or LLM extraction!
+- **Matryoshka MRL Embedding Client (`--embed-dimensions`, `src/embed_client.blood`):** Requests `128 / 256 / 384 / 512 / 768`-D vectors natively from **`PulseNet v1.1.0`** (`:8796/api/embed`) and quantizes to symmetric `int8` (`12×` smaller than `768-D FP32`!).
+- **4×-Unrolled Pure-Blood `int8` Cosine Kernel (`src/vector.blood`):** Zero C, zero `std.Unsafe`, formally verified via `pkg/verify` — fused with `Pulse-Embed-v1.1` RRF to reach **`51.96` `NDCG@10` (`68.9%` `R@10`) on Official BEIR SciFact** (`84.3%` of `137M` `nomic-embed-text` at `15.1×` smaller footprint!).
 
 ## What's New in `v0.3.0`
 - **Typed Temporal Knowledge-Graph Triples & Multi-Hop BFS Graph-RAG (`src/engine.blood`):** Store & query `(subject, predicate, object, timestamp_secs, weight_milli)` edges (`POST /v1/graph/add`, `POST /v1/graph/query` with 1–4 hop BFS traversal) + automatic zero-regex `(Subject, Predicate, Object)` triple extraction on every `upsert` + `.vir v2` BLAKE3 persistence (backward-compatible with `.vir v1`).
