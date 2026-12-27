@@ -279,7 +279,20 @@ priv fn parse_content_length(headers_str: str) -> u64 {
     0
 }
 
-priv fn read_http_request(fd: std.os.Fd) -> Option<(str, str, str)> needs { std.sys.Net } {
+priv fn client_wants_close(headers_str: str) -> bool {
+    let lines = headers_str.lines()
+    for i in 1..lines.len() {
+        let line = lines[i].trim()
+        if line.starts_with("Connection:") || line.starts_with("connection:") {
+            if line.contains("close") || line.contains("Close") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn read_http_request(fd: std.os.Fd) -> Option<(str, str, str, bool)> needs { std.sys.Net } {
     let buf = std.bytes.Bytes.with_capacity(4096)
     let hdr_end: u64 = std.u64.MAX
     let content_len: u64 = 0
@@ -303,7 +316,9 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<(str, str, str)> needs { std.
     if hdr_end == std.u64.MAX { return .None }
     let full = buf.to_str() ?? ""
     let hv: view str = full[0..(hdr_end - 4)]
-    let lines = hv.to_owned().lines()
+    let hdr_owned = hv.to_owned()
+    let wants_close = client_wants_close(hdr_owned)
+    let lines = hdr_owned.lines()
     if lines.is_empty() { return .None }
     let parts = lines[0].trim().split(" ")
     if parts.len() < 2 { return .None }
@@ -317,10 +332,10 @@ priv fn read_http_request(fd: std.os.Fd) -> Option<(str, str, str)> needs { std.
     }
     let body_end = std.num.min(full.len(), hdr_end + content_len)
     let bv: view str = full[hdr_end..body_end]
-    .Some((method, path, bv.to_owned()))
+    .Some((method, path, bv.to_owned(), wants_close))
 }
 
-priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse) -> bool needs { std.sys.Net, std.sys.Stdio } {
+priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool) -> bool needs { std.sys.Net, std.sys.Stdio } {
     let out = std.bytes.Bytes.with_capacity(resp.body.len() + 192)
     out.push_str("HTTP/1.1 ")
     out.push_u64(resp.status_code.to_u64())
@@ -330,7 +345,11 @@ priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse) -> bool needs { s
     out.push_str(resp.content_type)
     out.push_str("\r\nContent-Length: ")
     out.push_u64(resp.body.len())
-    out.push_str("\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
+    if keep_alive {
+        out.push_str("\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
+    } else {
+        out.push_str("\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")
+    }
     out.push_str(resp.body)
     std.sys.Net.send(fd, out) catch {
         std.sys.IoError { .. } => {
@@ -368,6 +387,7 @@ pub fn serve_http(
             .Ok(conn) => {
                 for _i in 0..500 {
                     let Some(req) = read_http_request(conn) else { break }
+                    let keep_alive = !req.3
                     let resp = if req.0 == "POST" && req.1 == "/v1/save" {
                         let save_target = match vault_path {
                             .Some(vp) => vp.clone()
@@ -386,7 +406,7 @@ pub fn serve_http(
                     } else {
                         handle_request(mut eng, req.0, req.1, req.2)
                     }
-                    if !write_http_response(conn, resp) { break }
+                    if !write_http_response(conn, resp, keep_alive) || !keep_alive { break }
                 }
                 std.sys.Net.close_quiet(move conn)
                 continue(served + 1)
