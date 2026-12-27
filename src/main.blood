@@ -128,7 +128,8 @@ pub fn main() -> u8 {
                 let root_dir = args[1].clone()
                 let out_path = "vaultir.vir"
                 let scope = "workspace"
-                let embed_cfg: Option<vaultir.embed_client.EmbedConfig> = .None
+                let embed_model = ""
+                let embed_port: u16 = 11434
                 let i: u64 = 2
                 while i < args.len() {
                     if args[i] == "--out" && i + 1 < args.len() {
@@ -138,11 +139,19 @@ pub fn main() -> u8 {
                         scope = args[i + 1].clone()
                         i += 2
                     } else if args[i] == "--embed-model" && i + 1 < args.len() {
-                        embed_cfg = .Some(vaultir.embed_client.EmbedConfig { model: args[i + 1].clone() })
+                        embed_model = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--embed-port" && i + 1 < args.len() {
+                        embed_port = (std.num.parse_u64(args[i + 1]) ?? 11434).to_u16()
                         i += 2
                     } else {
                         i += 1
                     }
+                }
+                let embed_cfg: Option<vaultir.embed_client.EmbedConfig> = if embed_model.len() > 0 {
+                    .Some(vaultir.embed_client.EmbedConfig { port: embed_port, model: embed_model })
+                } else {
+                    .None
                 }
                 let eng = vaultir.engine.VaultEngine.new()
                 let sum = vaultir.indexer.index_directory(mut eng, root_dir, scope, embed_cfg, 960, 160)
