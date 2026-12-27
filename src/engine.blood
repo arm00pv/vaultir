@@ -366,6 +366,69 @@ priv fn index_record_entities(mut v: VaultEngine, doc_idx: u64, entities: [str])
     }
 }
 
+/// Zero-regex deterministic `(Subject, Predicate, Object)` Knowledge-Graph triple extractor.
+/// Scans incoming memories for relational verbs (`powers`, `uses`, `leads`, `deploys`, `verifies`,
+/// `routes to`, `replaces`, `runs on`, `distilled from`, `depends on`) and emits typed temporal triples!
+pub fn extract_auto_triples(text: str, ts: u64) -> Vec<GraphTriple> {
+    let out: Vec<GraphTriple> = []
+    let rels: [str; 10] = [
+        " powers ",
+        " uses ",
+        " leads ",
+        " deploys ",
+        " verifies ",
+        " routes to ",
+        " replaces ",
+        " runs on ",
+        " distilled from ",
+        " depends on ",
+    ]
+    let sentences = text.split(".")
+    for si in 0..sentences.len() {
+        let sent = sentences[si].trim()
+        if sent.len() < 8 { continue }
+        let low = ascii_lower_str(sent)
+        for ri in 0..10 {
+            let pat = rels[ri]
+            if (try low.find(pat)).ok() is .Some(pos) {
+                if pos > 1 && pos + pat.len() < sent.len() {
+                    let s_view: view str = sent[0..pos]
+                    let o_view: view str = sent[(pos + pat.len())..sent.len()]
+                    let s_words = s_view.to_owned().trim().split(" ")
+                    let o_words = o_view.to_owned().trim().split(" ")
+                    if !s_words.is_empty() && !o_words.is_empty() {
+                        let s_start = if s_words.len() > 3 { s_words.len() - 3 } else { 0 }
+                        let sb = std.bytes.Bytes.new()
+                        for wi in s_start..s_words.len() {
+                            if wi > s_start { sb.push_byte(' ') }
+                            sb.push_str(s_words[wi].trim())
+                        }
+                        let o_end = std.num.min(3u64, o_words.len())
+                        let ob = std.bytes.Bytes.new()
+                        for wi in 0..o_end {
+                            if wi > 0 { ob.push_byte(' ') }
+                            ob.push_str(o_words[wi].trim())
+                        }
+                        let subj = (sb.to_str() ?? "").trim().clone()
+                        let obj = (ob.to_str() ?? "").trim().clone()
+                        let pred = pat.trim().clone()
+                        if subj.len() >= 2 && obj.len() >= 2 {
+                            out.push(GraphTriple {
+                                subject: subj
+                                predicate: pred
+                                object: obj
+                                timestamp_secs: ts
+                                weight_milli: 850
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Idempotently upsert a memory record (BLAKE3 deduplicated by `(scope, source_id, content)`).
 /// Returns `(chunk_id, is_new_record)`.
 pub fn VaultEngine.upsert(mut v: VaultEngine, input: MemoryInput) -> (str, bool) {
@@ -414,6 +477,10 @@ pub fn VaultEngine.upsert(mut v: VaultEngine, input: MemoryInput) -> (str, bool)
     v.id_to_idx.insert(cid.clone(), doc_idx)
     v.bm25.add_document(doc_idx, norm)
     index_record_entities(mut v, doc_idx, ents)
+    let auto_trips = extract_auto_triples(norm, input.timestamp_secs)
+    for ti in 0..auto_trips.len() {
+        let _ = v.add_triple(auto_trips[ti].clone())
+    }
     (cid, true)
 }
 

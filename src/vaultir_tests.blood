@@ -225,4 +225,14 @@ test "typed temporal Graph-RAG multi-hop traversal + HTTP router + .vir v2 BLAKE
     assert restored.stats().graph_triples == 4
     let r_hop2 = restored.query_graph("Dr. Rivera", 2)
     assert r_hop2.len() == 2
+
+    // Automatic zero-regex triple extraction during upsert!
+    let eng2 = vaultir.engine.VaultEngine.new()
+    let _ = eng2.upsert(vaultir.engine.MemoryInput {
+        content: "Pulse-Embed powers VaultIR. VaultIR runs on Blood native binaries."
+        timestamp_secs: 5000
+    })
+    assert eng2.stats().graph_triples >= 2
+    let auto_h2 = eng2.query_graph("Pulse-Embed", 2)
+    assert auto_h2.len() >= 2
 }
