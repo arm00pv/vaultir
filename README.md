@@ -1,10 +1,14 @@
-# VaultIR — Hybrid Vector (int8) + BM25 + Temporal Episodic Memory Engine (Native Blood)
+# VaultIR (`v0.3.0`) — Hybrid Vector (int8) + BM25 + Typed Temporal Graph-RAG Engine (Native Blood)
 
 [![CI](https://github.com/arm00pv/vaultir/actions/workflows/ci.yml/badge.svg)](https://github.com/arm00pv/vaultir/actions/workflows/ci.yml)
 [![Language: Blood](https://img.shields.io/badge/language-Blood%20v0.0.24-dc2626.svg)](https://blood-lang.org/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-**VaultIR** is the third pillar of the native Blood AI agent infrastructure stack alongside **[`ctxir`](https://github.com/arm00pv/ctxir)** (Prefill Context IR) and **[`ZapD`](https://github.com/arm00pv/zapd)** (Lossless Block-Parallel Speculative Decoder + Auto-Healing Proxy).
+**VaultIR** is Pillar #2 of the native Blood AI agent infrastructure stack alongside **[`ZapD`](https://github.com/arm00pv/zapd)**, **[`CageMCP`](https://github.com/arm00pv/cagemcp)**, **[`BloodTok`](https://github.com/arm00pv/bloodtok)**, and **[`PulseNet`](https://github.com/arm00pv/pulsenet)** (`Pulse-Embed-14M-768D`).
+
+## What's New in `v0.3.0`
+- **Typed Temporal Knowledge-Graph Triples & Multi-Hop BFS Graph-RAG (`src/engine.blood`):** Store & query `(subject, predicate, object, timestamp_secs, weight_milli)` edges (`POST /v1/graph/add`, `POST /v1/graph/query` with 1–4 hop BFS traversal) + automatic zero-regex `(Subject, Predicate, Object)` triple extraction on every `upsert` + `.vir v2` BLAKE3 persistence (backward-compatible with `.vir v1`).
+- **100% Pure-Blood End-to-End Neural RAG (`--embed-model` & `--embed-port`):** Works seamlessly across `vaultir index`, `vaultir query`, and `vaultir serve` with native Blood **`Pulse-Embed`** (`:8796`) or Ollama (`/api/embed`).
 
 It compiles to a **single zero-dependency native executable (`vaultir` / `vaultir.exe`)** and a **zero-`Unsafe` C-ABI shared library (`vaultir.dll` / `libvaultir.so` / `libvaultir.dylib` + `vaultir.h`)** combining:
 
