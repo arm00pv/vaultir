@@ -1,0 +1,132 @@
+namespace vaultir.embed_client
+
+// Native Blood Zero-Dependency HTTP/1.1 Dense Embedding Client over `std.sys.Net`.
+// Connects directly to local/LAN Ollama (`POST /api/embed`, e.g., `nomic-embed-text`,
+// `mxbai-embed-large`, `all-minilm`) or OpenAI-compatible `/v1/embeddings`, parses the
+// returned `f32` vector, and quantizes it 4x into symmetric `int8` (`[-127..127]`)!
+// Gracefully falls back to VaultIR's built-in 128-D offline semantic embedder if unreachable.
+
+@derive(Eq, Show)
+pub struct EmbedConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 11434
+    pub model: str = "nomic-embed-text"
+}
+
+/// Parse the first dense embedding array from either Ollama (`/api/embed` -> `{"embeddings":[[...]]}`)
+/// or OpenAI (`/v1/embeddings` -> `{"data":[{"embedding":[...]}]}`) JSON responses.
+pub fn parse_embedding_response_f32(body_json: str) -> Option<Vec<f32>> {
+    let cur = std.json.Cursor.new(body_json)
+    let res: Option<Vec<f32>> = try {
+        // Ollama format: {"embeddings": [[0.1, -0.2, ...]]}
+        if cur.opt_field("embeddings")? is .Some(embs) {
+            let outer = embs
+            if outer.next_elem()? is .Some(first_vec) {
+                let out: Vec<f32> = []
+                let inner = first_vec
+                while inner.next_elem()? is .Some(num_c) {
+                    out.push(num_c.as_f64()?.to_f32())
+                }
+                if !out.is_empty() { return .Some(out) }
+            }
+        }
+        // Ollama legacy format: {"embedding": [0.1, -0.2, ...]}
+        if cur.opt_field("embedding")? is .Some(emb) {
+            let out: Vec<f32> = []
+            let inner = emb
+            while inner.next_elem()? is .Some(num_c) {
+                out.push(num_c.as_f64()?.to_f32())
+            }
+            if !out.is_empty() { return .Some(out) }
+        }
+        // OpenAI format: {"data": [{"embedding": [0.1, -0.2, ...]}]}
+        if cur.opt_field("data")? is .Some(data_arr) {
+            let outer = data_arr
+            if outer.next_elem()? is .Some(item) {
+                if item.opt_field("embedding")? is .Some(emb) {
+                    let out: Vec<f32> = []
+                    let inner = emb
+                    while inner.next_elem()? is .Some(num_c) {
+                        out.push(num_c.as_f64()?.to_f32())
+                    }
+                    if !out.is_empty() { return .Some(out) }
+                }
+            }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    res
+}
+
+/// Request a dense embedding from Ollama `POST /api/embed` and quantize 4x to `int8`.
+/// Returns `.None` cleanly on network error, non-200 HTTP, or missing model so callers can fall back.
+pub fn fetch_ollama_embedding_i8(cfg: EmbedConfig, text: str) -> Option<Vec<i8>> needs { std.sys.Net } {
+    let ip: std.sys.Ipv4Addr = if cfg.host == "localhost" || cfg.host == "127.0.0.1" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        match try std.sys.Ipv4Addr.parse(cfg.host) {
+            .Ok(parsed) => parsed
+            .Err(_) => return .None
+        }
+    }
+    let addr = std.sys.SocketAddr.V4 { ip, port: cfg.port }
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let body = std.bytes.Bytes.with_capacity(text.len() + 96)
+    body.push_str("{\"model\":")
+    vaultir.chunk.push_json_str(mut body, cfg.model)
+    body.push_str(",\"input\":")
+    vaultir.chunk.push_json_str(mut body, text)
+    body.push_byte('}')
+
+    let req = std.bytes.Bytes.with_capacity(body.len() + 192)
+    req.push_str("POST /api/embed HTTP/1.1\r\nHost: ")
+    req.push_str(cfg.host)
+    req.push_byte(':')
+    req.push_u64(cfg.port.to_u64())
+    req.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    req.push_u64(body.len())
+    req.push_str("\r\nConnection: close\r\n\r\n")
+    req.push_bytes(body.view_of())
+
+    std.sys.Net.send(fd, req) catch {
+        std.sys.IoError { .. } => return .None
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(16384)
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    for _i in 0..256 {
+        chunk.clear()
+        let n = std.sys.Net.recv(fd, mut chunk) catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 { break }
+        raw.push_bytes(chunk.view_of())
+        if raw.len() > 2_097_152 { break }
+    }
+
+    let full = raw.to_str() ?? ""
+    if !full.starts_with("HTTP/1.1 200") && !full.starts_with("HTTP/1.0 200") {
+        return .None
+    }
+    let Some(sep) = (try full.find("\r\n\r\n")).ok() else { return .None }
+    let body_v: view str = full[(sep + 4)..full.len()]
+    let Some(f32_vec) = parse_embedding_response_f32(body_v.to_owned()) else { return .None }
+    .Some(vaultir.vector.quantize_f32_to_i8(f32_vec))
+}
+
+/// Embed `text` via Ollama dense model if configured & available, else fall back to built-in 128-D i8.
+pub fn embed_with_fallback(cfg: Option<EmbedConfig>, text: str) -> Vec<i8> needs { std.sys.Net } {
+    if cfg is .Some(c) {
+        if fetch_ollama_embedding_i8(c, text) is .Some(v) {
+            return v
+        }
+    }
+    vaultir.vector.embed_text_128_i8(text)
+}

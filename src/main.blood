@@ -64,7 +64,7 @@ priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError
 
     if as_json {
         let out = std.bytes.Bytes.with_capacity(256)
-        out.push_str("{\"version\":\"0.1.0\",\"active_records\":")
+        out.push_str("{\"version\":\"0.2.0\",\"active_records\":")
         out.push_u64(st.active_records)
         out.push_str(",\"unique_entities\":")
         out.push_u64(st.unique_entities)
@@ -81,7 +81,7 @@ priv fn run_bench(as_json: bool) needs { std.sys.Stdio } fails { std.sys.IoError
         return
     }
 
-    print_line("VaultIR v0.1.0 (Blood Native) -- Hybrid Vector (int8) + BM25 + Episodic Graph Memory Engine")?
+    print_line("VaultIR v0.2.0 (Blood Native) -- Hybrid Vector (int8) + BM25 + Episodic Graph Memory Engine")?
     print_line("===========================================================================================")?
     print_line("Indexed records   : ${st.active_records} | Entities: ${st.unique_entities} | BM25 terms: ${st.bm25_terms}")?
     print_line("Binary .vir size  : ${blob.len()} bytes (BLAKE3-256 verified round-trip OK)")?
@@ -107,17 +107,85 @@ pub fn main() -> u8 {
         let as_json = has_flag(args, "--json")
         let res = try {
             if cmd == "help" || cmd == "--help" || cmd == "-h" {
-                print_line("VaultIR v0.1.0 — Hybrid Vector (int8) + BM25 + Temporal Episodic Memory Engine (Native Blood)")?
+                print_line("VaultIR v0.2.0 — Hybrid Vector (int8) + BM25 + Temporal Episodic Memory Engine (Native Blood)")?
                 print_line("")?
                 print_line("Usage: vaultir <command> [options]")?
                 print_line("")?
                 print_line("Commands:")?
-                print_line("  bench [--json]                       Run LoCoMo + code-symbol hybrid memory benchmark")?
-                print_line("  serve [--port 8792] [--vault F.vir]  Start HTTP/1.1 memory server + live /ui explorer")?
-                print_line("  mcp   [--vault F.vir]                Start MCP (JSON-RPC 2.0 stdio) server for AI agents")?
-                print_line("  version                              Print version info")?
+                print_line("  bench [--json]                                         Run LoCoMo + code-symbol hybrid benchmark")?
+                print_line("  index <dir> [--out repo.vir] [--scope S] [--embed M]   Recursively index a codebase into a .vir vault")?
+                print_line("  query <vault.vir> <text> [--top-k 5] [--json]          Query a saved .vir vault & emit ctxir slices")?
+                print_line("  serve [--port 8792] [--vault F.vir]                    Start HTTP/1.1 memory server + live /ui")?
+                print_line("  mcp   [--vault F.vir]                                  Start MCP (JSON-RPC 2.0 stdio) server")?
+                print_line("  version                                                Print version info")?
             } else if cmd == "version" || cmd == "--version" {
-                print_line("vaultir 0.1.0 (Blood native hybrid vector + BM25 + temporal episodic memory engine)")?
+                print_line("vaultir 0.2.0 (Blood native hybrid vector + BM25 + temporal episodic memory engine)")?
+            } else if cmd == "index" {
+                if args.len() < 2 {
+                    print_line("usage: vaultir index <dir> [--out vault.vir] [--scope workspace] [--embed-model MODEL] [--json]")?
+                    return 2
+                }
+                let root_dir = args[1].clone()
+                let out_path = "vaultir.vir"
+                let scope = "workspace"
+                let embed_cfg: Option<vaultir.embed_client.EmbedConfig> = .None
+                let i: u64 = 2
+                while i < args.len() {
+                    if args[i] == "--out" && i + 1 < args.len() {
+                        out_path = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--scope" && i + 1 < args.len() {
+                        scope = args[i + 1].clone()
+                        i += 2
+                    } else if args[i] == "--embed-model" && i + 1 < args.len() {
+                        embed_cfg = .Some(vaultir.embed_client.EmbedConfig { model: args[i + 1].clone() })
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                let eng = vaultir.engine.VaultEngine.new()
+                let sum = vaultir.indexer.index_directory(mut eng, root_dir, scope, embed_cfg, 960, 160)
+                let saved_bytes = vaultir.engine.save_vault_file(eng, out_path)?
+                if as_json {
+                    print_line(sum.to_json())?
+                } else {
+                    print_line("VaultIR Indexer -> ${out_path} (${saved_bytes} bytes, BLAKE3-256 verified)")?
+                    print_line("  Files indexed : ${sum.files_indexed} (skipped ${sum.skipped_files})")?
+                    print_line("  Chunks stored : ${sum.chunks_created} (${sum.bytes_read} bytes read)")?
+                }
+            } else if cmd == "query" {
+                if args.len() < 3 {
+                    print_line("usage: vaultir query <vault.vir> <query> [--top-k 5] [--scope S] [--json]")?
+                    return 2
+                }
+                let vpath = args[1].clone()
+                let qtext = args[2].clone()
+                let top_k: u64 = 5
+                let scope_f: Option<str> = .None
+                let i: u64 = 3
+                while i < args.len() {
+                    if args[i] == "--top-k" && i + 1 < args.len() {
+                        top_k = std.num.parse_u64(args[i + 1]) ?? 5
+                        i += 2
+                    } else if args[i] == "--scope" && i + 1 < args.len() {
+                        scope_f = .Some(args[i + 1].clone())
+                        i += 2
+                    } else {
+                        i += 1
+                    }
+                }
+                let eng = vaultir.engine.load_vault_file(vpath)?
+                let bundle = eng.search(vaultir.engine.SearchQuery { text: qtext, scope_filter: scope_f, top_k })
+                if as_json {
+                    print_line(bundle.to_json())?
+                } else {
+                    print_line("VaultIR Query (${bundle.hits.len()} hits | ctxir_prefix_hash=${bundle.ctxir_prefix_hash}):")?
+                    for hi in 0..bundle.hits.len() {
+                        let h = bundle.hits[hi]
+                        print_line("  #${hi + 1} [score=${h.score_milli} cos=${h.vec_cosine_milli}] ${h.source_id} (id=${h.id})")?
+                    }
+                }
             } else if cmd == "serve" {
                 let port: u16 = 8792
                 let vault_path: Option<str> = .None

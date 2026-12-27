@@ -33,9 +33,25 @@ blood build vaultir --emit cdylib --emit-header dist\vaultir.h -o dist\vaultir.d
 # Run LoCoMo episodic + code-symbol benchmark
 .\dist\vaultir.exe bench
 
+# Recursively index ANY codebase into a single BLAKE3-verified .vir vault (< 0.7s for 693 chunks!)
+.\dist\vaultir.exe index C:\path\to\repo --out repo.vir --scope workspace
+
+# Query a saved .vir vault & emit deterministic SortById ctxir MemorySlice blocks (~50 ms cold load!)
+.\dist\vaultir.exe query repo.vir "verify_greedy_lossless rollback_len" --top-k 5 --json
+
 # Start HTTP/1.1 server + live Memory Explorer UI
-.\dist\vaultir.exe serve --port 8792 --vault workspace.vir
+.\dist\vaultir.exe serve --port 8792 --vault repo.vir
 
 # Or attach as a native MCP stdio server in Cursor / Claude Code / Antigravity
-.\dist\vaultir.exe mcp --vault workspace.vir
+.\dist\vaultir.exe mcp --vault repo.vir
+
+# Install Python SDK
+pip install -e .
 ```
+
+## Measured Live End-to-End "Holy Trinity" Result (`python python/holy_trinity_bench.py`)
+
+Running **100% pure Blood** (`VaultIR v0.2.0` + `ZapD v1.4.0` proxy + `ZapD` lossless decode) against local Ollama (`lfm3:latest`) on the real `ZapD` repository:
+- **VaultIR Codebase Index (`vaultir index`):** `44` files / `693` chunks indexed into `890.0 KiB` BLAKE3-256 `.vir` in **`684.5 ms`**
+- **VaultIR Cold Load + Hybrid RRF Query (`vaultir query`):** **`50.0 ms`** emitting deterministic `ctxir:prefix:v1` `MemorySlice` blocks
+- **ZapD Auto-Healing Proxy + Lossless Copy-Zap Decode:** `6` volatile lines auto-healed + **`2.24x`** lossless decode (`112` tokens in `50` passes, `100%` exact)

@@ -59,7 +59,7 @@ priv fn dashboard_html() -> str {
 <body>
 <div class="wrap">
   <h1>VaultIR Memory Engine</h1>
-  <div class="sub">Zero-Dependency Hybrid Vector (int8) + Okapi BM25 + Temporal Episodic Graph &middot; ctxir MemorySlice Native &middot; Blood v0.1.0</div>
+  <div class="sub">Zero-Dependency Hybrid Vector (int8) + Okapi BM25 + Temporal Episodic Graph &middot; ctxir MemorySlice Native &middot; Blood v0.2.0</div>
   <div class="grid">
     <div class="card"><div class="lbl">Active Memories</div><div class="val accent" id="s_act">0</div></div>
     <div class="card"><div class="lbl">Graph Entities</div><div class="val" id="s_ent">0</div></div>
@@ -118,7 +118,7 @@ refreshStats(); setInterval(refreshStats, 2000);
 /// Pure HTTP router for VaultIR (testable deterministically without socket/Fs I/O).
 pub fn handle_request(mut v: vaultir.engine.VaultEngine, method: str, path: str, body: str) -> HttpResponse {
     if method == "GET" && path == "/health" {
-        return ok_json("{\"status\":\"ok\",\"engine\":\"vaultir-blood\",\"version\":\"0.1.0\"}")
+        return ok_json("{\"status\":\"ok\",\"engine\":\"vaultir-blood\",\"version\":\"0.2.0\"}")
     }
     if method == "GET" && path == "/stats" {
         return ok_json(v.stats().to_json())
@@ -141,6 +141,20 @@ pub fn handle_request(mut v: vaultir.engine.VaultEngine, method: str, path: str,
     err_json(404, "Not Found", "unknown endpoint")
 }
 
+priv fn parse_opt_f32_quantized(cur: std.json.Cursor, field_name: str) -> Option<Vec<i8>> fails { std.json.Bad } {
+    if cur.opt_field(field_name)? is .Some(arr) {
+        let fvec: Vec<f32> = []
+        let iter = arr
+        while iter.next_elem()? is .Some(el) {
+            fvec.push(el.as_f64()?.to_f32())
+        }
+        if !fvec.is_empty() {
+            return .Some(vaultir.vector.quantize_f32_to_i8(fvec))
+        }
+    }
+    .None
+}
+
 priv fn handle_remember(mut v: vaultir.engine.VaultEngine, body: str) -> HttpResponse {
     let cur = std.json.Cursor.new(body)
     let res = try {
@@ -152,6 +166,7 @@ priv fn handle_remember(mut v: vaultir.engine.VaultEngine, body: str) -> HttpRes
         let ttl = cur.u64_or("ttl_secs", 0)?
         let imp = cur.u64_or("importance_milli", 500)?.to_u32()
         let chunk_size = cur.u64_or("chunk_bytes", 0)?
+        let custom_vec = parse_opt_f32_quantized(cur, "embedding_f32")?
 
         if chunk_size >= 64 {
             let ids = v.ingest_document(vaultir.engine.IngestDocRequest {
@@ -183,6 +198,7 @@ priv fn handle_remember(mut v: vaultir.engine.VaultEngine, body: str) -> HttpRes
             timestamp_secs: ts
             ttl_secs: ttl
             importance_milli: imp
+            custom_vec_i8: custom_vec
         })
         let out = std.bytes.Bytes.with_capacity(96)
         out.push_str("{\"id\":")
@@ -205,11 +221,13 @@ priv fn handle_search(mut v: vaultir.engine.VaultEngine, body: str) -> HttpRespo
         let top_k = cur.u64_or("top_k", 5)?
         let now_secs = cur.u64_or("now_secs", 0)?
         let expand = cur.bool_or("expand_graph", true)?
+        let q_vec = parse_opt_f32_quantized(cur, "query_embedding_f32")?
         let bundle = v.search(vaultir.engine.SearchQuery {
             text: query
             scope_filter: scope
             now_secs
             top_k
+            query_vec_i8: q_vec
             expand_graph: expand
         })
         return ok_json(bundle.to_json())
@@ -341,7 +359,7 @@ pub fn serve_http(
         }
     }
 
-    std.sys.Stdio.write_out("VaultIR v0.1.0 Hybrid Memory Server (Blood Native) listening on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("VaultIR v0.2.0 Hybrid Memory Server (Blood Native) listening on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Explorer UI  : http://127.0.0.1:${port}/ui\n")?
 
     loop (served: u64 = 0) {

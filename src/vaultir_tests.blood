@@ -157,11 +157,41 @@ test "mcp + server: JSON-RPC 2.0 MCP tools and HTTP endpoints work end-to-end" {
 
     // HTTP router endpoints
     let h = vaultir.server.handle_request(mut eng, "GET", "/health", "")
-    assert h.status_code == 200 && h.body.contains("0.1.0")
+    assert h.status_code == 200 && h.body.contains("0.2.0")
     let ui = vaultir.server.handle_request(mut eng, "GET", "/ui", "")
     assert ui.status_code == 200 && ui.body.contains("VaultIR Memory Engine")
     let hr = vaultir.server.handle_request(mut eng, "POST", "/v1/remember", "{\"content\":\"HTTP doc chunk test.\",\"scope\":\"http\"}")
     assert hr.status_code == 200 && hr.body.contains("\"created\":true")
     let hs = vaultir.server.handle_request(mut eng, "POST", "/v1/search", "{\"query\":\"HTTP doc chunk\",\"top_k\":2}")
     assert hs.status_code == 200 && hs.body.contains("ctxir_memory_slices")
+
+    // Verify dense f32 embedding quantization over HTTP /v1/remember + /v1/search
+    let er = vaultir.server.handle_request(mut eng, "POST", "/v1/remember", "{\"content\":\"Dense vector test\",\"embedding_f32\":[0.9,0.1,0.0,0.2]}")
+    assert er.status_code == 200
+    let es = vaultir.server.handle_request(mut eng, "POST", "/v1/search", "{\"query\":\"unrelated\",\"query_embedding_f32\":[0.9,0.1,0.0,0.2],\"top_k\":1}")
+    assert es.status_code == 200 && es.body.contains("Dense vector test")
+}
+
+test "embed_client + indexer: parses Ollama/OpenAI embeddings and indexes temp codebase" {
+    let o1 = vaultir.embed_client.parse_embedding_response_f32("{\"embeddings\":[[0.5,-0.25,0.75,0.0]]}")
+    assert o1 is .Some(v1) && v1.len() == 4
+    let o2 = vaultir.embed_client.parse_embedding_response_f32("{\"data\":[{\"embedding\":[0.1,0.2,0.3]}]}")
+    assert o2 is .Some(v2) && v2.len() == 3
+
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("vaultir-idx")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let f1 = std.path.join(tmp.path(), "controller.blood")
+        let code = "pub fn verify_greedy_lossless() { let rollback_len = 0 }"
+        let raw_b = std.bytes.of_str(code)
+        let vec_b: Vec<u8> = Vec.with_capacity(raw_b.len())
+        for i in 0..raw_b.len() { vec_b.push(raw_b.view_of()[i]) }
+        std.sys.Fs.write(f1, vec_b)?
+
+        let eng = vaultir.engine.VaultEngine.new()
+        let sum = vaultir.indexer.index_directory(mut eng, tmp.path(), "repo", .None, 512, 64)
+        assert sum.files_indexed == 1 && sum.chunks_created == 1
+        let hits = eng.search(vaultir.engine.SearchQuery { text: "verifyGreedy rollback_len", top_k: 2 })
+        assert hits.hits.len() == 1 && hits.hits[0].source_id == "controller.blood"
+    }
 }

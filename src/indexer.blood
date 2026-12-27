@@ -1,0 +1,154 @@
+namespace vaultir.indexer
+
+// Recursive Codebase & Documentation Indexer (`vaultir index <dir> --out repo.vir`).
+// Walks a workspace tree over `std.sys.Fs`, skips build/VCS directories and binary files,
+// chunks UTF-8 source & doc files on newline boundaries, and populates a BLAKE3-verified VaultEngine.
+
+@derive(Copy, Eq, Show)
+pub struct IndexSummary {
+    pub files_indexed: u64
+    pub chunks_created: u64
+    pub bytes_read: u64
+    pub skipped_files: u64
+}
+
+pub fn IndexSummary.to_json(s: IndexSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(160)
+    out.push_str("{\"files_indexed\":")
+    out.push_u64(s.files_indexed)
+    out.push_str(",\"chunks_created\":")
+    out.push_u64(s.chunks_created)
+    out.push_str(",\"bytes_read\":")
+    out.push_u64(s.bytes_read)
+    out.push_str(",\"skipped_files\":")
+    out.push_u64(s.skipped_files)
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn should_skip_dir(name: str) -> bool {
+    name == ".git"
+        || name == ".blood"
+        || name == "dist"
+        || name == "target"
+        || name == "node_modules"
+        || name == "__pycache__"
+        || name == ".venv"
+        || name == "venv"
+        || name == "build"
+        || name.starts_with(".")
+}
+
+pub fn is_indexable_filename(name: str) -> bool {
+    name.ends_with(".blood")
+        || name.ends_with(".rs")
+        || name.ends_with(".py")
+        || name.ends_with(".c")
+        || name.ends_with(".h")
+        || name.ends_with(".hpp")
+        || name.ends_with(".cpp")
+        || name.ends_with(".ts")
+        || name.ends_with(".tsx")
+        || name.ends_with(".js")
+        || name.ends_with(".jsx")
+        || name.ends_with(".md")
+        || name.ends_with(".toml")
+        || name.ends_with(".json")
+        || name.ends_with(".yml")
+        || name.ends_with(".yaml")
+        || name.ends_with(".ps1")
+        || name.ends_with(".sh")
+        || name.ends_with(".txt")
+}
+
+priv struct WalkItem {
+    abs_path: str
+    rel_path: str
+}
+
+/// Recursively index all text/code files under `root_dir` into `eng`.
+/// Uses an explicit iterative worklist (zero recursion stack limits) and caps individual files at 256 KiB.
+pub fn index_directory(
+    mut eng: vaultir.engine.VaultEngine,
+    root_dir: str,
+    scope: str,
+    embed_cfg: Option<vaultir.embed_client.EmbedConfig>,
+    chunk_bytes: u64,
+    overlap_bytes: u64,
+) -> IndexSummary needs { std.sys.Fs, std.sys.Net } {
+    let summary = IndexSummary {
+        files_indexed: 0
+        chunks_created: 0
+        bytes_read: 0
+        skipped_files: 0
+    }
+
+    let queue: Vec<WalkItem> = [WalkItem { abs_path: root_dir.clone(), rel_path: "" }]
+    let q_idx: u64 = 0
+
+    while q_idx < queue.len() {
+        let cur = queue[q_idx].clone()
+        q_idx += 1
+
+        let entries = match try std.sys.Fs.list(cur.abs_path) {
+            .Ok(list) => list
+            .Err(_) => continue
+        }
+
+        for i in 0..entries.len() {
+            let e = entries[i]
+            let child_abs = std.path.join(cur.abs_path, e.name)
+            let child_rel = if cur.rel_path.is_empty() {
+                e.name.clone()
+            } else {
+                "${cur.rel_path}/${e.name}"
+            }
+
+            match e.kind {
+                .Dir => {
+                    if !should_skip_dir(e.name) {
+                        queue.push(WalkItem { abs_path: child_abs, rel_path: child_rel })
+                    }
+                }
+                .File => {
+                    if !is_indexable_filename(e.name) {
+                        summary.skipped_files += 1
+                        continue
+                    }
+                    let text_opt: Option<str> = try std.sys.Fs.read_text(child_abs)
+                    match text_opt {
+                        .Some(content) => {
+                            if content.is_empty() || content.len() > 262_144 {
+                                summary.skipped_files += 1
+                                continue
+                            }
+                            summary.files_indexed += 1
+                            summary.bytes_read += content.len()
+                            let chunks = vaultir.chunk.chunk_text(child_rel, scope, content, chunk_bytes, overlap_bytes)
+                            for ci in 0..chunks.len() {
+                                let ch = chunks[ci]
+                                let vec_i8 = vaultir.embed_client.embed_with_fallback(embed_cfg, ch.content)
+                                let (_, is_new) = eng.upsert(vaultir.engine.MemoryInput {
+                                    content: ch.content.clone()
+                                    scope: scope.clone()
+                                    source_id: child_rel.clone()
+                                    session_id: "index"
+                                    timestamp_secs: 0
+                                    ttl_secs: 0
+                                    importance_milli: 600
+                                    entities: []
+                                    custom_vec_i8: .Some(vec_i8)
+                                })
+                                if is_new { summary.chunks_created += 1 }
+                            }
+                        }
+                        .None => summary.skipped_files += 1
+                    }
+                }
+                .Symlink | .Other => summary.skipped_files += 1
+            }
+        }
+    }
+
+    summary
+}
