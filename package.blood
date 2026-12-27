@@ -1,6 +1,6 @@
 Package {
     name: "vaultir"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "vaultir.cli.main"
     ffi: Ffi { symbols: ["vaultir_*"] }
     test_deps: [

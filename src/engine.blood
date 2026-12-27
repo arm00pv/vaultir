@@ -80,11 +80,21 @@ pub struct SearchBundle {
     pub ctxir_prefix_hash: str
 }
 
+@derive(Eq, Show)
+pub struct GraphTriple {
+    pub subject: str
+    pub predicate: str
+    pub object: str
+    pub timestamp_secs: u64 = 0
+    pub weight_milli: u32 = 1000
+}
+
 @derive(Copy, Eq, Show)
 pub struct VaultStats {
     pub total_records: u64
     pub active_records: u64
     pub unique_entities: u64
+    pub graph_triples: u64
     pub bm25_terms: u64
     pub total_searches: u64
 }
@@ -93,6 +103,7 @@ pub struct VaultEngine {
     pub records: Vec<MemoryRecord>
     pub id_to_idx: Map<str, u64>
     pub entity_to_docs: Map<str, Vec<u64>>
+    pub triples: Vec<GraphTriple>
     pub bm25: vaultir.bm25.Bm25Index
     pub total_searches: u64
 }
@@ -102,6 +113,7 @@ pub fn VaultEngine.new() -> VaultEngine {
         records: []
         id_to_idx: Map.new()
         entity_to_docs: Map.new()
+        triples: []
         bm25: vaultir.bm25.Bm25Index.new()
         total_searches: 0
     }
@@ -116,25 +128,132 @@ pub fn VaultEngine.stats(v: VaultEngine) -> VaultStats {
         total_records: v.records.len()
         active_records: active
         unique_entities: v.entity_to_docs.len()
+        graph_triples: v.triples.len()
         bm25_terms: v.bm25.postings.len()
         total_searches: v.total_searches
     }
 }
 
 pub fn VaultStats.to_json(s: VaultStats) -> str {
-    let out = std.bytes.Bytes.with_capacity(192)
+    let out = std.bytes.Bytes.with_capacity(224)
     out.push_str("{\"total_records\":")
     out.push_u64(s.total_records)
     out.push_str(",\"active_records\":")
     out.push_u64(s.active_records)
     out.push_str(",\"unique_entities\":")
     out.push_u64(s.unique_entities)
+    out.push_str(",\"graph_triples\":")
+    out.push_u64(s.graph_triples)
     out.push_str(",\"bm25_terms\":")
     out.push_u64(s.bm25_terms)
     out.push_str(",\"total_searches\":")
     out.push_u64(s.total_searches)
     out.push_byte('}')
     out.to_str() ?? "{}"
+}
+
+priv fn str_lower_ascii(s: str) -> str {
+    let b = std.bytes.of_str(s)
+    let v = b.view_of()
+    let out = std.bytes.Bytes.with_capacity(v.len())
+    for i in 0..v.len() {
+        let ch = v[i]
+        if ch >= 'A' && ch <= 'Z' {
+            out.push_byte(ch + 32u8)
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Upsert a typed temporal knowledge-graph edge `(subject, predicate, object, timestamp_secs)`.
+/// Returns `true` if a new triple was created, `false` if an existing triple was refreshed.
+pub fn VaultEngine.add_triple(mut v: VaultEngine, t: GraphTriple) -> bool {
+    let s_low = str_lower_ascii(t.subject)
+    let p_low = str_lower_ascii(t.predicate)
+    let o_low = str_lower_ascii(t.object)
+    for i in 0..v.triples.len() {
+        if str_lower_ascii(v.triples[i].subject) == s_low
+            && str_lower_ascii(v.triples[i].predicate) == p_low
+            && str_lower_ascii(v.triples[i].object) == o_low
+        {
+            if t.timestamp_secs >= v.triples[i].timestamp_secs {
+                v.triples[i].timestamp_secs = t.timestamp_secs
+            }
+            if t.weight_milli > v.triples[i].weight_milli {
+                v.triples[i].weight_milli = t.weight_milli
+            }
+            return false
+        }
+    }
+    v.triples.push(t.clone())
+    true
+}
+
+/// Multi-hop BFS traversal (`max_hops` in `1..4`) over typed temporal Graph-RAG triples starting from `entity`.
+pub fn VaultEngine.query_graph(v: VaultEngine, entity: str, max_hops: u64) -> Vec<GraphTriple> {
+    let hops = std.num.min(std.num.max(1u64, max_hops), 4u64)
+    let frontier: Vec<str> = [str_lower_ascii(entity)]
+    let visited: Map<str, bool> = Map.new()
+    let _ = visited.insert(str_lower_ascii(entity), true)
+    let used_edge: Vec<bool> = Vec.with_capacity(v.triples.len())
+    for _ in 0..v.triples.len() { used_edge.push(false) }
+
+    let result: Vec<GraphTriple> = []
+    for _hop in 0..hops {
+        let next_frontier: Vec<str> = []
+        for fi in 0..frontier.len() {
+            let needle = frontier[fi]
+            if needle.len() == 0 { continue }
+            for ti in 0..v.triples.len() {
+                if used_edge[ti] { continue }
+                let sl = str_lower_ascii(v.triples[ti].subject)
+                let ol = str_lower_ascii(v.triples[ti].object)
+                let hit_s = sl == needle || sl.contains(needle)
+                let hit_o = ol == needle || ol.contains(needle)
+                if hit_s || hit_o {
+                    used_edge[ti] = true
+                    result.push(v.triples[ti].clone())
+                    if (try visited.get(sl)).is_err() {
+                        let _ = visited.insert(sl.clone(), true)
+                        next_frontier.push(sl)
+                    }
+                    if (try visited.get(ol)).is_err() {
+                        let _ = visited.insert(ol.clone(), true)
+                        next_frontier.push(ol)
+                    }
+                }
+            }
+        }
+        if next_frontier.is_empty() { break }
+        frontier = next_frontier
+    }
+    result
+}
+
+pub fn triples_to_json(triples: [GraphTriple]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64 + triples.len() * 96)
+    out.push_str("{\"count\":")
+    out.push_u64(triples.len())
+    out.push_str(",\"triples\":[")
+    for i in 0..triples.len() {
+        if i > 0 { out.push_byte(',') }
+        let t = triples[i]
+        out.push_str("{\"subject\":")
+        vaultir.chunk.push_json_str(mut out, t.subject)
+        out.push_str(",\"predicate\":")
+        vaultir.chunk.push_json_str(mut out, t.predicate)
+        out.push_str(",\"object\":")
+        vaultir.chunk.push_json_str(mut out, t.object)
+        out.push_str(",\"timestamp_secs\":")
+        out.push_u64(t.timestamp_secs)
+        out.push_str(",\"weight_milli\":")
+        out.push_u64(t.weight_milli.to_u64())
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{\"count\":0,\"triples\":[]}"
 }
 
 pub fn SearchBundle.to_json(b: SearchBundle) -> str {
@@ -600,9 +719,9 @@ pub fn serialize_vault(v: VaultEngine) -> std.bytes.Bytes {
             active_indices.push(i)
         }
     }
-    let out = std.bytes.Bytes.with_capacity(64 + active_indices.len() * 256)
+    let out = std.bytes.Bytes.with_capacity(64 + active_indices.len() * 256 + v.triples.len() * 64)
     out.push_str("VIR1")
-    out.push_u32_le(1)
+    out.push_u32_le(2)
     out.push_u64_le(active_indices.len())
 
     for k in 0..active_indices.len() {
@@ -624,6 +743,17 @@ pub fn serialize_vault(v: VaultEngine) -> std.bytes.Bytes {
         }
     }
 
+    // `.vir v2`: append typed temporal Knowledge-Graph triples before BLAKE3-256 trailer
+    out.push_u64_le(v.triples.len())
+    for ti in 0..v.triples.len() {
+        let tr = v.triples[ti]
+        push_len_str(mut out, tr.subject)
+        push_len_str(mut out, tr.predicate)
+        push_len_str(mut out, tr.object)
+        out.push_u64_le(tr.timestamp_secs)
+        out.push_u32_le(tr.weight_milli)
+    }
+
     let digest: [u8; 32] = std.hash.blake3(out.view_of())
     for i in 0..32 {
         out.push_byte(digest[i])
@@ -637,7 +767,7 @@ pub fn deserialize_vault(raw: [u8]) -> VaultEngine fails { VaultError } {
     if raw.len() < 48 { fail .TooShort }
     if raw[0] != 'V' || raw[1] != 'I' || raw[2] != 'R' || raw[3] != '1' { fail .BadMagic }
     let ver = read_u32_le(raw, 4)
-    if ver != 1 { fail .UnsupportedVersion { version: ver } }
+    if ver != 1 && ver != 2 { fail .UnsupportedVersion { version: ver } }
 
     let payload_end = raw.len() - 32
     let computed: [u8; 32] = std.hash.blake3(raw[0..payload_end])
@@ -689,6 +819,27 @@ pub fn deserialize_vault(raw: [u8]) -> VaultEngine fails { VaultError } {
             entities: ents
             custom_vec_i8: .Some(vec_i8)
         })
+    }
+    if ver >= 2 && off + 8 <= payload_end {
+        let tcount = read_u64_le(raw, off)
+        off += 8
+        for _ti in 0..tcount {
+            let subject = read_len_str(raw, mut off, payload_end)?
+            let predicate = read_len_str(raw, mut off, payload_end)?
+            let object = read_len_str(raw, mut off, payload_end)?
+            if off + 12 > payload_end { fail .TruncatedPayload }
+            let tts = read_u64_le(raw, off)
+            off += 8
+            let tw = read_u32_le(raw, off)
+            off += 4
+            let _ = eng.add_triple(GraphTriple {
+                subject
+                predicate
+                object
+                timestamp_secs: tts
+                weight_milli: tw
+            })
+        }
     }
     eng
 }

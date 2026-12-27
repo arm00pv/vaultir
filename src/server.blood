@@ -118,7 +118,7 @@ refreshStats(); setInterval(refreshStats, 2000);
 /// Pure HTTP router for VaultIR (testable deterministically without socket/Fs I/O).
 pub fn handle_request(mut v: vaultir.engine.VaultEngine, method: str, path: str, body: str) -> HttpResponse {
     if method == "GET" && path == "/health" {
-        return ok_json("{\"status\":\"ok\",\"engine\":\"vaultir-blood\",\"version\":\"0.2.0\"}")
+        return ok_json("{\"status\":\"ok\",\"engine\":\"vaultir-blood\",\"version\":\"0.3.0\"}")
     }
     if method == "GET" && path == "/stats" {
         return ok_json(v.stats().to_json())
@@ -131,6 +131,12 @@ pub fn handle_request(mut v: vaultir.engine.VaultEngine, method: str, path: str,
     }
     if method == "POST" && path == "/v1/search" {
         return handle_search(mut v, body)
+    }
+    if method == "POST" && path == "/v1/graph/add" {
+        return handle_graph_add(mut v, body)
+    }
+    if method == "POST" && path == "/v1/graph/query" {
+        return handle_graph_query(v, body)
     }
     if method == "POST" && path == "/v1/forget" {
         return handle_forget(mut v, body)
@@ -233,6 +239,50 @@ priv fn handle_search(mut v: vaultir.engine.VaultEngine, body: str) -> HttpRespo
         return ok_json(bundle.to_json())
     } catch {
         std.json.Bad { .. } => err_json(400, "Bad Request", "invalid search json")
+    }
+    res
+}
+
+priv fn handle_graph_add(mut v: vaultir.engine.VaultEngine, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let subject = cur.str_or("subject", "")?
+        let predicate = cur.str_or("predicate", "")?
+        let object = cur.str_or("object", "")?
+        let ts = cur.u64_or("timestamp_secs", 0)?
+        let weight = cur.u64_or("weight_milli", 1000)?.to_u32()
+        if subject.len() == 0 || predicate.len() == 0 || object.len() == 0 {
+            return err_json(400, "Bad Request", "subject, predicate, and object are required")
+        }
+        let created = v.add_triple(vaultir.engine.GraphTriple {
+            subject
+            predicate
+            object
+            timestamp_secs: ts
+            weight_milli: weight
+        })
+        let out = std.bytes.Bytes.with_capacity(96)
+        out.push_str("{\"created\":")
+        if created { out.push_str("true") } else { out.push_str("false") }
+        out.push_str(",\"graph_triples\":")
+        out.push_u64(v.triples.len())
+        out.push_byte('}')
+        return ok_json(out.to_str() ?? "{}")
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid graph/add json")
+    }
+    res
+}
+
+priv fn handle_graph_query(v: vaultir.engine.VaultEngine, body: str) -> HttpResponse {
+    let cur = std.json.Cursor.new(body)
+    let res = try {
+        let entity = cur.str_or("entity", "")?
+        let max_hops = cur.u64_or("max_hops", 2)?
+        let matches = v.query_graph(entity, max_hops)
+        return ok_json(vaultir.engine.triples_to_json(matches))
+    } catch {
+        std.json.Bad { .. } => err_json(400, "Bad Request", "invalid graph/query json")
     }
     res
 }
@@ -363,6 +413,7 @@ priv fn write_http_response(fd: std.os.Fd, resp: HttpResponse, keep_alive: bool)
 pub fn serve_http(
     port: u16,
     vault_path: Option<str>,
+    embed_cfg: Option<vaultir.embed_client.EmbedConfig> = .None,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
@@ -373,13 +424,16 @@ pub fn serve_http(
         if (try std.sys.Fs.exists(vp)).ok() == .Some(true) {
             if (try vaultir.engine.load_vault_file(vp)).ok() is .Some(loaded) {
                 eng = loaded
-                std.sys.Stdio.write_out("  Loaded Vault : ${eng.stats().active_records} memories from ${vp}\n")?
+                std.sys.Stdio.write_out("  Loaded Vault : ${eng.stats().active_records} memories, ${eng.stats().graph_triples} graph triples from ${vp}\n")?
             }
         }
     }
 
-    std.sys.Stdio.write_out("VaultIR v0.2.0 Hybrid Memory Server (Blood Native) listening on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("VaultIR v0.3.0 Hybrid Vector + BM25 + Typed Temporal Graph-RAG Server (Blood Native) on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Explorer UI  : http://127.0.0.1:${port}/ui\n")?
+    if embed_cfg is .Some(ec) {
+        std.sys.Stdio.write_out("  Neural Embed : http://${ec.host}:${ec.port} (model=${ec.model})\n")?
+    }
 
     loop (served: u64 = 0) {
         let client_res = try std.sys.Net.accept(listener)
@@ -403,6 +457,70 @@ pub fn serve_http(
                             }
                             .Err(_) => err_json(500, "Internal Server Error", "failed to save .vir file")
                         }
+                    } else if req.0 == "POST" && req.1 == "/v1/search" && embed_cfg.is_some() {
+                        let cur = std.json.Cursor.new(req.2)
+                        let sresp = try {
+                            let query = cur.str_or("query", "")?
+                            let scope = cur.opt_str("scope")?
+                            let top_k = cur.u64_or("top_k", 5)?
+                            let now_secs = cur.u64_or("now_secs", 0)?
+                            let expand = cur.bool_or("expand_graph", true)?
+                            let q_vec_opt = parse_opt_f32_quantized(cur, "query_embedding_f32")?
+                            let final_qv: Option<Vec<i8>> = if q_vec_opt.is_some() {
+                                q_vec_opt
+                            } else {
+                                .Some(vaultir.embed_client.embed_with_fallback(embed_cfg, query))
+                            }
+                            let bundle = eng.search(vaultir.engine.SearchQuery {
+                                text: query
+                                scope_filter: scope
+                                now_secs
+                                top_k
+                                query_vec_i8: final_qv
+                                expand_graph: expand
+                            })
+                            ok_json(bundle.to_json())
+                        } catch {
+                            std.json.Bad { .. } => err_json(400, "Bad Request", "invalid search json")
+                        }
+                        sresp
+                    } else if req.0 == "POST" && req.1 == "/v1/remember" && embed_cfg.is_some() {
+                        let cur = std.json.Cursor.new(req.2)
+                        let rresp = try {
+                            let content = cur.str_or("content", "")?
+                            let scope = cur.str_or("scope", "default")?
+                            let source_id = cur.str_or("source_id", "http")?
+                            let session_id = cur.str_or("session_id", "http-session")?
+                            let ts = cur.u64_or("timestamp_secs", 0)?
+                            let ttl = cur.u64_or("ttl_secs", 0)?
+                            let imp = cur.u64_or("importance_milli", 500)?.to_u32()
+                            let custom_vec = parse_opt_f32_quantized(cur, "embedding_f32")?
+                            let final_v: Option<Vec<i8>> = if custom_vec.is_some() {
+                                custom_vec
+                            } else {
+                                .Some(vaultir.embed_client.embed_with_fallback(embed_cfg, content))
+                            }
+                            let (cid, is_new) = eng.upsert(vaultir.engine.MemoryInput {
+                                content
+                                scope
+                                source_id
+                                session_id
+                                timestamp_secs: ts
+                                ttl_secs: ttl
+                                importance_milli: imp
+                                custom_vec_i8: final_v
+                            })
+                            let out = std.bytes.Bytes.with_capacity(96)
+                            out.push_str("{\"id\":")
+                            vaultir.chunk.push_json_str(mut out, cid)
+                            out.push_str(",\"created\":")
+                            if is_new { out.push_str("true") } else { out.push_str("false") }
+                            out.push_byte('}')
+                            ok_json(out.to_str() ?? "{}")
+                        } catch {
+                            std.json.Bad { .. } => err_json(400, "Bad Request", "invalid remember json")
+                        }
+                        rresp
                     } else {
                         handle_request(mut eng, req.0, req.1, req.2)
                     }

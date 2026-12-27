@@ -157,7 +157,7 @@ test "mcp + server: JSON-RPC 2.0 MCP tools and HTTP endpoints work end-to-end" {
 
     // HTTP router endpoints
     let h = vaultir.server.handle_request(mut eng, "GET", "/health", "")
-    assert h.status_code == 200 && h.body.contains("0.2.0")
+    assert h.status_code == 200 && h.body.contains("0.3.0")
     let ui = vaultir.server.handle_request(mut eng, "GET", "/ui", "")
     assert ui.status_code == 200 && ui.body.contains("VaultIR Memory Engine")
     let hr = vaultir.server.handle_request(mut eng, "POST", "/v1/remember", "{\"content\":\"HTTP doc chunk test.\",\"scope\":\"http\"}")
@@ -194,4 +194,35 @@ test "embed_client + indexer: parses Ollama/OpenAI embeddings and indexes temp c
         let hits = eng.search(vaultir.engine.SearchQuery { text: "verifyGreedy rollback_len", top_k: 2 })
         assert hits.hits.len() == 1 && hits.hits[0].source_id == "controller.blood"
     }
+}
+
+test "typed temporal Graph-RAG multi-hop traversal + HTTP router + .vir v2 BLAKE3 persistence" {
+    let eng = vaultir.engine.VaultEngine.new()
+    assert eng.add_triple(vaultir.engine.GraphTriple { subject: "Dr. Rivera", predicate: "leads", object: "Northstar Lab", timestamp_secs: 1000 })
+    assert eng.add_triple(vaultir.engine.GraphTriple { subject: "Northstar Lab", predicate: "deploys", object: "Pulse-Embed-14M", timestamp_secs: 2000 })
+    assert eng.add_triple(vaultir.engine.GraphTriple { subject: "Pulse-Embed-14M", predicate: "powers", object: "VaultIR", timestamp_secs: 3000 })
+    // Deduplication updates timestamp without duplicating edge
+    assert !eng.add_triple(vaultir.engine.GraphTriple { subject: "Dr. Rivera", predicate: "leads", object: "Northstar Lab", timestamp_secs: 1500 })
+    assert eng.stats().graph_triples == 3
+
+    // 1-hop finds direct edge; 2-hop discovers Northstar Lab -> Pulse-Embed-14M!
+    let hop1 = eng.query_graph("Dr. Rivera", 1)
+    assert hop1.len() == 1
+    let hop2 = eng.query_graph("Dr. Rivera", 2)
+    assert hop2.len() == 2
+    let hop3 = eng.query_graph("Dr. Rivera", 3)
+    assert hop3.len() == 3
+
+    // HTTP /v1/graph/add & /v1/graph/query router verification
+    let r_add = vaultir.server.handle_request(mut eng, "POST", "/v1/graph/add", "{\"subject\":\"VaultIR\",\"predicate\":\"verifies_with\",\"object\":\"BLAKE3\",\"timestamp_secs\":4000}")
+    assert r_add.status_code == 200 && r_add.body.contains("\"graph_triples\":4")
+    let r_q = vaultir.server.handle_request(mut eng, "POST", "/v1/graph/query", "{\"entity\":\"Pulse-Embed-14M\",\"max_hops\":2}")
+    assert r_q.status_code == 200 && r_q.body.contains("BLAKE3")
+
+    // `.vir v2` BLAKE3 persistence preserves all 4 graph triples bit-identically!
+    let blob = vaultir.engine.serialize_vault(eng)
+    let restored = vaultir.engine.deserialize_vault(blob.view_of())?
+    assert restored.stats().graph_triples == 4
+    let r_hop2 = restored.query_graph("Dr. Rivera", 2)
+    assert r_hop2.len() == 2
 }
