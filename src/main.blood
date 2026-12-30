@@ -139,7 +139,7 @@ pub fn main() -> u8 {
                     } else if args[i] == "--scope" && i + 1 < args.len() {
                         scope = args[i + 1].clone()
                         i += 2
-                    } else if args[i] == "--embed-model" && i + 1 < args.len() {
+                    } else if (args[i] == "--embed-model" || args[i] == "--embed") && i + 1 < args.len() {
                         embed_model = args[i + 1].clone()
                         i += 2
                     } else if args[i] == "--embed-port" && i + 1 < args.len() {
@@ -187,7 +187,7 @@ pub fn main() -> u8 {
                     } else if args[i] == "--scope" && i + 1 < args.len() {
                         scope_f = .Some(args[i + 1].clone())
                         i += 2
-                    } else if args[i] == "--embed-model" && i + 1 < args.len() {
+                    } else if (args[i] == "--embed-model" || args[i] == "--embed") && i + 1 < args.len() {
                         embed_model = args[i + 1].clone()
                         i += 2
                     } else if args[i] == "--embed-port" && i + 1 < args.len() {
@@ -231,7 +231,7 @@ pub fn main() -> u8 {
                     } else if args[i] == "--vault" && i + 1 < args.len() {
                         vault_path = .Some(args[i + 1].clone())
                         i += 2
-                    } else if args[i] == "--embed-model" && i + 1 < args.len() {
+                    } else if (args[i] == "--embed-model" || args[i] == "--embed") && i + 1 < args.len() {
                         embed_model = args[i + 1].clone()
                         i += 2
                     } else if args[i] == "--embed-port" && i + 1 < args.len() {
