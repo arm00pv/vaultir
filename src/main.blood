@@ -107,7 +107,7 @@ pub fn main() -> u8 {
         let as_json = has_flag(args, "--json")
         let res = try {
             if cmd == "help" || cmd == "--help" || cmd == "-h" {
-                print_line("VaultIR v0.6.1 — Neural-Priority Z-Score Hybrid (int8 + BM25) + Batched MRL Indexer + Auto-Triple Temporal Graph-RAG (Native Blood)")?
+                print_line("VaultIR v0.6.2 — Neural-Priority Z-Score Hybrid (int8 + BM25) + Configurable Batched MRL Indexer + Auto-Triple Graph-RAG (Native Blood)")?
                 print_line("")?
                 print_line("Usage: vaultir <command> [options]")?
                 print_line("")?
@@ -119,7 +119,7 @@ pub fn main() -> u8 {
                 print_line("  mcp   [--vault F.vir]                                  Start MCP (JSON-RPC 2.0 stdio) server")?
                 print_line("  version                                                Print version info")?
             } else if cmd == "version" || cmd == "--version" {
-                print_line("vaultir 0.6.1 (Blood native neural-priority z-score hybrid vector + BM25 + batched MRL indexer + auto-triple temporal Graph-RAG)")?
+                print_line("vaultir 0.6.2 (Blood native neural-priority z-score hybrid vector + BM25 + configurable batched MRL indexer + auto-triple Graph-RAG)")?
             } else if cmd == "index" {
                 if args.len() < 2 {
                     print_line("usage: vaultir index <dir> [--out vault.vir] [--scope workspace] [--embed-model MODEL] [--json]")?
@@ -131,6 +131,7 @@ pub fn main() -> u8 {
                 let embed_model = ""
                 let embed_port: u16 = 11434
                 let embed_dims: u64 = 0
+                let batch_size: u64 = 16
                 let i: u64 = 2
                 while i < args.len() {
                     if args[i] == "--out" && i + 1 < args.len() {
@@ -148,12 +149,15 @@ pub fn main() -> u8 {
                     } else if args[i] == "--embed-dimensions" && i + 1 < args.len() {
                         embed_dims = std.num.parse_u64(args[i + 1]) ?? 0
                         i += 2
+                    } else if args[i] == "--batch-size" && i + 1 < args.len() {
+                        batch_size = std.num.parse_u64(args[i + 1]) ?? 16
+                        i += 2
                     } else {
                         i += 1
                     }
                 }
                 let embed_cfg: Option<vaultir.embed_client.EmbedConfig> = if embed_model.len() > 0 {
-                    .Some(vaultir.embed_client.EmbedConfig { port: embed_port, model: embed_model, dimensions: embed_dims })
+                    .Some(vaultir.embed_client.EmbedConfig { port: embed_port, model: embed_model, dimensions: embed_dims, batch_size })
                 } else {
                     .None
                 }

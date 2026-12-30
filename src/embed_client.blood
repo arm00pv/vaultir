@@ -12,6 +12,7 @@ pub struct EmbedConfig {
     pub port: u16 = 11434
     pub model: str = "nomic-embed-text"
     pub dimensions: u64 = 0
+    pub batch_size: u64 = 16
 }
 
 /// Parse the first dense embedding array from either Ollama (`/api/embed` -> `{"embeddings":[[...]]}`)
@@ -245,11 +246,15 @@ pub fn fetch_embeddings_batch_i8(cfg: EmbedConfig, texts: [str]) -> Option<Vec<V
     .Some(out)
 }
 
-/// Embed a list of texts in batches of 16 via one HTTP call per batch (with graceful per-item / offline fallback).
+/// Embed a list of texts in configurable batches (`cfg.batch_size`, default 16, clamped 1..64) via one HTTP call per batch.
 pub fn embed_batch_with_fallback(cfg: Option<EmbedConfig>, texts: [str]) -> Vec<Vec<i8>> needs { std.sys.Net } {
     let out: Vec<Vec<i8>> = Vec.with_capacity(texts.len())
     if texts.is_empty() { return out }
-    let batch_sz: u64 = 16
+    let raw_bs: u64 = match cfg {
+        .Some(c) => if c.batch_size == 0 { 16 } else { c.batch_size }
+        .None => 16
+    }
+    let batch_sz: u64 = std.num.min(64u64, std.num.max(1u64, raw_bs))
     let off: u64 = 0
     while off < texts.len() {
         let end = std.num.min(texts.len(), off + batch_sz)
