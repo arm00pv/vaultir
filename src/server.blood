@@ -118,7 +118,7 @@ refreshStats(); setInterval(refreshStats, 2000);
 /// Pure HTTP router for VaultIR (testable deterministically without socket/Fs I/O).
 pub fn handle_request(mut v: vaultir.engine.VaultEngine, method: str, path: str, body: str) -> HttpResponse {
     if method == "GET" && path == "/health" {
-        return ok_json("{\"status\":\"ok\",\"engine\":\"vaultir-blood\",\"version\":\"0.6.0\"}")
+        return ok_json("{\"status\":\"ok\",\"engine\":\"vaultir-blood\",\"version\":\"0.6.1\"}")
     }
     if method == "GET" && path == "/stats" {
         return ok_json(v.stats().to_json())
@@ -429,7 +429,7 @@ pub fn serve_http(
         }
     }
 
-    std.sys.Stdio.write_out("VaultIR v0.6.0 Neural-Priority Z-Score Hybrid (4x-Unrolled int8 + BM25) + Auto-Triple Graph-RAG + MRL Server on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("VaultIR v0.6.1 Neural-Priority Z-Score Hybrid (4x-Unrolled int8 + BM25) + Batched MRL Indexer + Auto-Triple Graph-RAG Server on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Explorer UI  : http://127.0.0.1:${port}/ui\n")?
     if embed_cfg is .Some(ec) {
         std.sys.Stdio.write_out("  Neural Embed : http://${ec.host}:${ec.port} (model=${ec.model})\n")?

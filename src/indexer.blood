@@ -125,9 +125,11 @@ pub fn index_directory(
                             summary.files_indexed += 1
                             summary.bytes_read += content.len()
                             let chunks = vaultir.chunk.chunk_text(child_rel, scope, content, chunk_bytes, overlap_bytes)
+                            let chunk_texts: Vec<str> = Vec.with_capacity(chunks.len())
+                            for ci in 0..chunks.len() { chunk_texts.push(chunks[ci].content.clone()) }
+                            let vecs_i8 = vaultir.embed_client.embed_batch_with_fallback(embed_cfg, chunk_texts)
                             for ci in 0..chunks.len() {
                                 let ch = chunks[ci]
-                                let vec_i8 = vaultir.embed_client.embed_with_fallback(embed_cfg, ch.content)
                                 let (_, is_new) = eng.upsert(vaultir.engine.MemoryInput {
                                     content: ch.content.clone()
                                     scope: scope.clone()
@@ -137,7 +139,7 @@ pub fn index_directory(
                                     ttl_secs: 0
                                     importance_milli: 600
                                     entities: []
-                                    custom_vec_i8: .Some(vec_i8)
+                                    custom_vec_i8: .Some(vecs_i8[ci].clone())
                                 })
                                 if is_new { summary.chunks_created += 1 }
                             }

@@ -126,6 +126,152 @@ pub fn fetch_ollama_embedding_i8(cfg: EmbedConfig, text: str) -> Option<Vec<i8>>
     .Some(vaultir.vector.quantize_f32_to_i8(f32_vec))
 }
 
+/// Parse ALL dense embedding arrays from either Ollama (`/api/embed` -> `{"embeddings":[[...],...]}`)
+/// or OpenAI (`/v1/embeddings` -> `{"data":[{"embedding":[...]},...]}`) JSON responses.
+pub fn parse_embeddings_batch_f32(body_json: str) -> Option<Vec<Vec<f32>>> {
+    let cur = std.json.Cursor.new(body_json)
+    let res: Option<Vec<Vec<f32>>> = try {
+        if cur.opt_field("embeddings")? is .Some(embs) {
+            let outer = embs
+            let all: Vec<Vec<f32>> = []
+            while outer.next_elem()? is .Some(vec_c) {
+                let row: Vec<f32> = []
+                let inner = vec_c
+                while inner.next_elem()? is .Some(num_c) {
+                    row.push(num_c.as_f64()?.to_f32())
+                }
+                if !row.is_empty() { all.push(row) }
+            }
+            if !all.is_empty() { return .Some(all) }
+        }
+        if cur.opt_field("data")? is .Some(data_arr) {
+            let outer = data_arr
+            let all: Vec<Vec<f32>> = []
+            while outer.next_elem()? is .Some(item) {
+                if item.opt_field("embedding")? is .Some(emb) {
+                    let row: Vec<f32> = []
+                    let inner = emb
+                    while inner.next_elem()? is .Some(num_c) {
+                        row.push(num_c.as_f64()?.to_f32())
+                    }
+                    if !row.is_empty() { all.push(row) }
+                }
+            }
+            if !all.is_empty() { return .Some(all) }
+        }
+        if parse_embedding_response_f32(body_json) is .Some(single) {
+            return .Some([single])
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    res
+}
+
+/// Request a batch of dense embeddings in ONE HTTP call (`"input": ["...", "..."]`) from Ollama / PulseNet v1.7.2+.
+pub fn fetch_embeddings_batch_i8(cfg: EmbedConfig, texts: [str]) -> Option<Vec<Vec<i8>>> needs { std.sys.Net } {
+    if texts.is_empty() { return .Some([]) }
+    let ip: std.sys.Ipv4Addr = if cfg.host == "localhost" || cfg.host == "127.0.0.1" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        match try std.sys.Ipv4Addr.parse(cfg.host) {
+            .Ok(parsed) => parsed
+            .Err(_) => return .None
+        }
+    }
+    let addr = std.sys.SocketAddr.V4 { ip, port: cfg.port }
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let est_bytes: u64 = 128
+    for i in 0..texts.len() { est_bytes += texts[i].len() + 8 }
+    let body = std.bytes.Bytes.with_capacity(est_bytes)
+    body.push_str("{\"model\":")
+    vaultir.chunk.push_json_str(mut body, cfg.model)
+    body.push_str(",\"input\":[")
+    for i in 0..texts.len() {
+        if i > 0 { body.push_byte(',') }
+        vaultir.chunk.push_json_str(mut body, texts[i])
+    }
+    body.push_byte(']')
+    if cfg.dimensions > 0 {
+        body.push_str(",\"dimensions\":")
+        body.push_u64(cfg.dimensions)
+    }
+    body.push_byte('}')
+
+    let req = std.bytes.Bytes.with_capacity(body.len() + 192)
+    req.push_str("POST /api/embed HTTP/1.1\r\nHost: ")
+    req.push_str(cfg.host)
+    req.push_byte(':')
+    req.push_u64(cfg.port.to_u64())
+    req.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    req.push_u64(body.len())
+    req.push_str("\r\nConnection: close\r\n\r\n")
+    req.push_bytes(body.view_of())
+
+    std.sys.Net.send(fd, req) catch {
+        std.sys.IoError { .. } => return .None
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(65536)
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    for _i in 0..1024 {
+        chunk.clear()
+        let n = std.sys.Net.recv(fd, mut chunk) catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 { break }
+        raw.push_bytes(chunk.view_of())
+        if raw.len() > 8_388_608 { break }
+    }
+
+    let full = raw.to_str() ?? ""
+    if !full.starts_with("HTTP/1.1 200") && !full.starts_with("HTTP/1.0 200") {
+        return .None
+    }
+    let Some(sep) = (try full.find("\r\n\r\n")).ok() else { return .None }
+    let body_v: view str = full[(sep + 4)..full.len()]
+    let Some(vecs) = parse_embeddings_batch_f32(body_v.to_owned()) else { return .None }
+    if vecs.len() != texts.len() { return .None }
+    let out: Vec<Vec<i8>> = Vec.with_capacity(vecs.len())
+    for i in 0..vecs.len() {
+        out.push(vaultir.vector.quantize_f32_to_i8(vecs[i]))
+    }
+    .Some(out)
+}
+
+/// Embed a list of texts in batches of 16 via one HTTP call per batch (with graceful per-item / offline fallback).
+pub fn embed_batch_with_fallback(cfg: Option<EmbedConfig>, texts: [str]) -> Vec<Vec<i8>> needs { std.sys.Net } {
+    let out: Vec<Vec<i8>> = Vec.with_capacity(texts.len())
+    if texts.is_empty() { return out }
+    let batch_sz: u64 = 16
+    let off: u64 = 0
+    while off < texts.len() {
+        let end = std.num.min(texts.len(), off + batch_sz)
+        let slice_t: Vec<str> = Vec.with_capacity(end - off)
+        for i in off..end { slice_t.push(texts[i].clone()) }
+        let pushed = false
+        if cfg is .Some(c) {
+            if fetch_embeddings_batch_i8(c, slice_t) is .Some(bvecs) {
+                for j in 0..bvecs.len() { out.push(bvecs[j].clone()) }
+                pushed = true
+            }
+        }
+        if !pushed {
+            for j in 0..slice_t.len() {
+                out.push(embed_with_fallback(cfg, slice_t[j]))
+            }
+        }
+        off = end
+    }
+    out
+}
+
 /// Embed `text` via Ollama dense model if configured & available, else fall back to built-in 128-D i8.
 pub fn embed_with_fallback(cfg: Option<EmbedConfig>, text: str) -> Vec<i8> needs { std.sys.Net } {
     if cfg is .Some(c) {

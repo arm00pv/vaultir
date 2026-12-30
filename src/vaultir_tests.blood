@@ -157,7 +157,7 @@ test "mcp + server: JSON-RPC 2.0 MCP tools and HTTP endpoints work end-to-end" {
 
     // HTTP router endpoints
     let h = vaultir.server.handle_request(mut eng, "GET", "/health", "")
-    assert h.status_code == 200 && h.body.contains("0.6.0")
+    assert h.status_code == 200 && h.body.contains("0.6.1")
     let ui = vaultir.server.handle_request(mut eng, "GET", "/ui", "")
     assert ui.status_code == 200 && ui.body.contains("VaultIR Memory Engine")
     let hr = vaultir.server.handle_request(mut eng, "POST", "/v1/remember", "{\"content\":\"HTTP doc chunk test.\",\"scope\":\"http\"}")
@@ -263,4 +263,14 @@ test "search: score-calibrated hybrid fusion favors decisive neural cosine margi
     assert res.hits.len() == 2
     assert res.hits[0].source_id == "cardio.txt"
     assert res.hits[0].score_milli > res.hits[1].score_milli
+}
+
+test "embed_client: batched OpenAI & Ollama JSON responses parse all embedding vectors" {
+    let oai = "{\"object\":\"list\",\"data\":[{\"index\":0,\"embedding\":[0.5,-0.5,0.25]},{\"index\":1,\"embedding\":[-0.1,0.2,0.9]}]}"
+    let Some(v1) = vaultir.embed_client.parse_embeddings_batch_f32(oai) else { assert false; return }
+    assert v1.len() == 2 && v1[0].len() == 3 && v1[1].len() == 3 && v1[0][0] > 0.4f32 && v1[1][2] > 0.8f32
+
+    let oll = "{\"embeddings\":[[0.1,0.2],[0.3,0.4],[0.5,0.6]]}"
+    let Some(v2) = vaultir.embed_client.parse_embeddings_batch_f32(oll) else { assert false; return }
+    assert v2.len() == 3 && v2[2].len() == 2 && v2[2][1] > 0.55f32
 }
