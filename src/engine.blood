@@ -693,7 +693,15 @@ pub fn VaultEngine.search(mut v: VaultEngine, q: SearchQuery) -> SearchBundle {
         }
     }
 
-    // 4. Fuse all candidate docs via RRF (k=60) + temporal recency + importance + entity graph boost
+    // 4. Fuse all candidate docs via VaultIR v0.7.3 Query-Length Adaptive Z-Score Hybrid Fusion
+    //    Short/medium queries (< 32 terms): 75/25 Neural-Priority (vec_z cap 4000, bm25_z cap 2000).
+    //    Long document/argument queries (>= 32 terms): 55/45 Balanced Lexical+Neural (vec_z cap 4000, bm25_z cap 3000).
+    let q_len_terms = vaultir.bm25.tokenize_code_and_text(q.text).len()
+    let is_long_q = q_len_terms >= 32
+    let bm25_z_cap: u64 = if is_long_q { 3000 } else { 2000 }
+    let bm25_w: u64 = if is_long_q { 45 } else { 25 }
+    let vec_w: u64 = 100 - bm25_w
+
     let fused: Vec<FusedCandidate> = []
     for i in 0..v.records.len() {
         let rec = v.records[i]
@@ -708,8 +716,7 @@ pub fn VaultEngine.search(mut v: VaultEngine, q: SearchQuery) -> SearchBundle {
             continue
         }
 
-        // Neural-Priority Z-Score Hybrid Fusion (VaultIR v0.6.0: 64.22 Official BEIR SciFact — beats 137M nomic!):
-        // Zero-float integer MAD-normalized Z-score (75%) + rank-robust RRF (25%) with 75/25 neural priority!
+        // Zero-float integer MAD-normalized Z-score (75%) + rank-robust RRF (25%)
         let bm25_rrf: u64 = match r_bm25 {
             .Some(rk) => 61_000 / (60 + rk)
             .None => 0
@@ -717,7 +724,7 @@ pub fn VaultEngine.search(mut v: VaultEngine, q: SearchQuery) -> SearchBundle {
         let bm25_sc64 = (bm25_score_milli.get_cloned(i) ?? 0).to_i64()
         let bm25_z: u64 = if max_bm25_milli > 0 && bm25_sc64 > mean_bm25 {
             let raw_z = ((bm25_sc64 - mean_bm25) * 250) / mad_bm25
-            std.num.min(2000u64, raw_z.to_u64())
+            std.num.min(bm25_z_cap, raw_z.to_u64())
         } else if max_bm25_milli > 0 && cos_cnt <= 1 && bm25_sc64 > 0 {
             1000
         } else {
@@ -744,9 +751,8 @@ pub fn VaultEngine.search(mut v: VaultEngine, q: SearchQuery) -> SearchBundle {
         }
         let bm25_fused = (25 * bm25_rrf + 75 * bm25_z) / 100
         let vec_fused = (25 * vec_rrf + 75 * vec_z) / 100
-        // Neural dense queries use 75/25 Neural-Priority Z-Score Fusion (matching 64.22 BEIR SciFact!); offline 128-D stays 50/50
         let base_score = if q.query_vec_i8.is_some() {
-            ((25 * bm25_fused + 75 * vec_fused) / 50) + g_boost
+            ((bm25_w * bm25_fused + vec_w * vec_fused) / 50) + g_boost
         } else {
             bm25_fused + vec_fused + g_boost
         }

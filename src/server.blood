@@ -118,7 +118,7 @@ refreshStats(); setInterval(refreshStats, 2000);
 /// Pure HTTP router for VaultIR (testable deterministically without socket/Fs I/O).
 pub fn handle_request(mut v: vaultir.engine.VaultEngine, method: str, path: str, body: str) -> HttpResponse {
     if method == "GET" && path == "/health" {
-        return ok_json("{\"status\":\"ok\",\"engine\":\"vaultir-blood\",\"version\":\"0.7.2\"}")
+        return ok_json("{\"status\":\"ok\",\"engine\":\"vaultir-blood\",\"version\":\"0.7.3\"}")
     }
     if method == "GET" && path == "/stats" {
         return ok_json(v.stats().to_json())
@@ -467,9 +467,11 @@ pub fn serve_http(
                             let expand = cur.bool_or("expand_graph", true)?
                             let collds_rerank = cur.bool_or("collds_rerank", false)?
                             let collds_cands = cur.u64_or("collds_candidates", 12)?
-                            let collds_alpha = cur.f64_or("collds_alpha", 0.62)?.to_f32()
+                            let collds_alpha = cur.f64_or("collds_alpha", 0.0)?.to_f32()
                             let collds_off = cur.u64_or("landmark_offset", 0)?
-                            let collds_s1_pct = cur.u64_or("collds_stage1_pct", 60)?
+                            let q_long = vaultir.bm25.tokenize_code_and_text(query).len() >= 32
+                            let def_s1_pct: u64 = if q_long { 70 } else { 78 }
+                            let collds_s1_pct = cur.u64_or("collds_stage1_pct", def_s1_pct)?
                             let q_vec_opt = parse_opt_f32_quantized(cur, "query_embedding_f32")?
                             let final_qv: Option<Vec<i8>> = if q_vec_opt.is_some() {
                                 q_vec_opt
