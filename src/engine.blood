@@ -811,6 +811,51 @@ pub fn VaultEngine.search(mut v: VaultEngine, q: SearchQuery) -> SearchBundle {
     }
 }
 
+/// Stage-2 Reranker Helper: reorders a Stage-1 `SearchBundle` using ranked candidate indices & scores
+/// (e.g. from `PulseNet v2.0.0` `Pulse-ColLDS 16x256-D MaxSim`), truncates to `top_k`, and recomputes
+/// deterministic `id`-sorted `ctxir_memory_slices` + `ctxir_prefix_hash` so KV caches stay 100% warm!
+pub fn rerank_bundle(
+    bundle: SearchBundle,
+    ranked_indices: [u64],
+    ranked_scores_milli: [u64],
+    top_k: u64,
+) -> SearchBundle {
+    let take_n = std.num.min(top_k, ranked_indices.len())
+    let new_hits: Vec<SearchHit> = Vec.with_capacity(take_n)
+    let id_blocks: Vec<IdBlockPair> = Vec.with_capacity(take_n)
+    for r in 0..take_n {
+        let idx = ranked_indices[r]
+        if idx >= bundle.hits.len() { continue }
+        let h = bundle.hits[idx]
+        let sc = if r < ranked_scores_milli.len() { ranked_scores_milli[r] } else { h.score_milli }
+        new_hits.push(SearchHit {
+            id: h.id.clone()
+            content: h.content.clone()
+            scope: h.scope.clone()
+            source_id: h.source_id.clone()
+            session_id: h.session_id.clone()
+            timestamp_secs: h.timestamp_secs
+            score_milli: sc
+            vec_cosine_milli: h.vec_cosine_milli
+            graph_boost_milli: h.graph_boost_milli
+        })
+        let meta = vaultir.chunk.MemorySliceMeta { id: h.id.clone(), source_id: h.source_id.clone(), scope: h.scope.clone() }
+        let canon = vaultir.chunk.format_ctxir_memory_block(meta, h.content)
+        id_blocks.push(IdBlockPair { id: h.id.clone(), canon_json: canon })
+    }
+    id_blocks.sort_by { a, b => a.id.cmp(b.id) }
+    let ctxir_slices: Vec<str> = Vec.with_capacity(id_blocks.len())
+    for i in 0..id_blocks.len() {
+        ctxir_slices.push(id_blocks[i].canon_json.clone())
+    }
+    let ctxir_hash = vaultir.chunk.compute_ctxir_memory_prefix_hash(ctxir_slices)
+    SearchBundle {
+        hits: new_hits
+        ctxir_memory_slices: ctxir_slices
+        ctxir_prefix_hash: ctxir_hash
+    }
+}
+
 // ============================================================================
 // BLAKE3-Authenticated Binary Persistence (`*.vir` v1 Format)
 // ============================================================================

@@ -157,7 +157,7 @@ test "mcp + server: JSON-RPC 2.0 MCP tools and HTTP endpoints work end-to-end" {
 
     // HTTP router endpoints
     let h = vaultir.server.handle_request(mut eng, "GET", "/health", "")
-    assert h.status_code == 200 && h.body.contains("0.6.2")
+    assert h.status_code == 200 && h.body.contains("0.7.0")
     let ui = vaultir.server.handle_request(mut eng, "GET", "/ui", "")
     assert ui.status_code == 200 && ui.body.contains("VaultIR Memory Engine")
     let hr = vaultir.server.handle_request(mut eng, "POST", "/v1/remember", "{\"content\":\"HTTP doc chunk test.\",\"scope\":\"http\"}")
@@ -273,4 +273,21 @@ test "embed_client: batched OpenAI & Ollama JSON responses parse all embedding v
     let oll = "{\"embeddings\":[[0.1,0.2],[0.3,0.4],[0.5,0.6]]}"
     let Some(v2) = vaultir.embed_client.parse_embeddings_batch_f32(oll) else { assert false; return }
     assert v2.len() == 3 && v2[2].len() == 2 && v2[2][1] > 0.55f32
+}
+
+test "collds: Stage-2 Pulse-ColLDS MaxSim JSON parser & deterministic ctxir bundle reranker" {
+    let j = "{\"object\":\"collds_ranking\",\"results\":[{\"index\":1,\"hybrid_score\":0.742,\"single_score\":0.710,\"maxsim_score\":0.764},{\"index\":0,\"hybrid_score\":0.412,\"single_score\":0.450,\"maxsim_score\":0.386}]}"
+    let Some(rk) = vaultir.embed_client.parse_collds_rerank_response(j) else { assert false; return }
+    assert rk.len() == 2 && rk[0].index == 1 && rk[0].hybrid_milli == 742 && rk[1].index == 0 && rk[1].hybrid_milli == 412
+
+    let eng = vaultir.engine.VaultEngine.new()
+    let _ = eng.upsert(vaultir.engine.MemoryInput { content: "First memory alpha beta gamma.", source_id: "a.txt" })
+    let _ = eng.upsert(vaultir.engine.MemoryInput { content: "Second memory alpha delta epsilon.", source_id: "b.txt" })
+    let b1 = eng.search(vaultir.engine.SearchQuery { text: "alpha", top_k: 2, expand_graph: false })
+    assert b1.hits.len() == 2
+    let orig_second_id = b1.hits[1].id.clone()
+    let b2 = vaultir.engine.rerank_bundle(b1, [1u64, 0u64], [742u64, 412u64], 2)
+    assert b2.hits.len() == 2 && b2.hits[0].id == orig_second_id && b2.hits[0].score_milli == 742
+    // Deterministic ctxir SortById prefix hash MUST stay identical when the same 2 memories are kept!
+    assert b2.ctxir_prefix_hash == b1.ctxir_prefix_hash
 }
