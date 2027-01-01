@@ -441,7 +441,7 @@ pub fn serve_http(
             .Ok(conn) => {
                 for _i in 0..500 {
                     let Some(req) = read_http_request(conn) else { break }
-                    let keep_alive = !req.3
+                    let keep_alive = false
                     let resp = if req.0 == "POST" && req.1 == "/v1/save" {
                         let save_target = match vault_path {
                             .Some(vp) => vp.clone()
