@@ -468,6 +468,7 @@ pub fn serve_http(
                             let collds_rerank = cur.bool_or("collds_rerank", false)?
                             let collds_cands = cur.u64_or("collds_candidates", 8)?
                             let collds_alpha = cur.f64_or("collds_alpha", 0.40)?.to_f32()
+                            let collds_off = cur.u64_or("landmark_offset", 0)?
                             let q_vec_opt = parse_opt_f32_quantized(cur, "query_embedding_f32")?
                             let final_qv: Option<Vec<i8>> = if q_vec_opt.is_some() {
                                 q_vec_opt
@@ -487,7 +488,7 @@ pub fn serve_http(
                                 let mut_docs: Vec<str> = Vec.with_capacity(bundle.hits.len())
                                 for hi in 0..bundle.hits.len() { mut_docs.push(bundle.hits[hi].content.clone()) }
                                 match embed_cfg {
-                                    .Some(ec) => match vaultir.embed_client.fetch_collds_rerank(ec, query, mut_docs, collds_alpha) {
+                                    .Some(ec) => match vaultir.embed_client.fetch_collds_rerank(ec, query, mut_docs, collds_alpha, collds_off) {
                                         .Some(ranked) => {
                                             let r_idx: Vec<u64> = Vec.with_capacity(ranked.len())
                                             let r_sc: Vec<u64> = Vec.with_capacity(ranked.len())

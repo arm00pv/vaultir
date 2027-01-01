@@ -320,7 +320,7 @@ pub fn parse_collds_rerank_response(body_json: str) -> Option<Vec<ColLdsRankItem
 }
 
 /// Stage-2 Late-Interaction `Pulse-ColLDS` (`16x256-D MaxSim`) reranking via `PulseNet v2.0.0` `POST /v1/collds/score`.
-pub fn fetch_collds_rerank(cfg: EmbedConfig, query: str, docs: [str], alpha: f32) -> Option<Vec<ColLdsRankItem>> needs { std.sys.Net } {
+pub fn fetch_collds_rerank(cfg: EmbedConfig, query: str, docs: [str], alpha: f32, lm_off: u64 = 0) -> Option<Vec<ColLdsRankItem>> needs { std.sys.Net } {
     if docs.is_empty() { return .Some([]) }
     let ip: std.sys.Ipv4Addr = if cfg.host == "localhost" || cfg.host == "127.0.0.1" {
         std.sys.Ipv4Addr.LOCALHOST
@@ -352,7 +352,9 @@ pub fn fetch_collds_rerank(cfg: EmbedConfig, query: str, docs: [str], alpha: f32
     if a_milli < 100 { body.push_byte('0') }
     if a_milli < 10 { body.push_byte('0') }
     body.push_u64(a_milli)
-    body.push_str(",\"max_k\":16,\"landmark_dim\":256}")
+    body.push_str(",\"max_k\":16,\"landmark_dim\":256,\"landmark_offset\":")
+    body.push_u64(lm_off)
+    body.push_byte('}')
 
     let req = std.bytes.Bytes.with_capacity(body.len() + 192)
     req.push_str("POST /v1/collds/score HTTP/1.1\r\nHost: ")
