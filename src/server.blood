@@ -118,7 +118,7 @@ refreshStats(); setInterval(refreshStats, 2000);
 /// Pure HTTP router for VaultIR (testable deterministically without socket/Fs I/O).
 pub fn handle_request(mut v: vaultir.engine.VaultEngine, method: str, path: str, body: str) -> HttpResponse {
     if method == "GET" && path == "/health" {
-        return ok_json("{\"status\":\"ok\",\"engine\":\"vaultir-blood\",\"version\":\"0.7.0\"}")
+        return ok_json("{\"status\":\"ok\",\"engine\":\"vaultir-blood\",\"version\":\"0.7.2\"}")
     }
     if method == "GET" && path == "/stats" {
         return ok_json(v.stats().to_json())
@@ -429,7 +429,7 @@ pub fn serve_http(
         }
     }
 
-    std.sys.Stdio.write_out("VaultIR v0.7.0 Neural-Priority Z-Score Hybrid + Stage-2 Pulse-ColLDS MaxSim Rerank + Configurable Batched MRL Indexer + Graph-RAG Server on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("VaultIR v0.7.2 Neural-Priority Lifted-Z Hybrid + Stage-2 Z-Score Pulse-ColLDS MaxSim Rerank + MRL Indexer + Graph-RAG Server on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Explorer UI  : http://127.0.0.1:${port}/ui\n")?
     if embed_cfg is .Some(ec) {
         std.sys.Stdio.write_out("  Neural Embed : http://${ec.host}:${ec.port} (model=${ec.model})\n")?
@@ -466,9 +466,10 @@ pub fn serve_http(
                             let now_secs = cur.u64_or("now_secs", 0)?
                             let expand = cur.bool_or("expand_graph", true)?
                             let collds_rerank = cur.bool_or("collds_rerank", false)?
-                            let collds_cands = cur.u64_or("collds_candidates", 8)?
-                            let collds_alpha = cur.f64_or("collds_alpha", 0.40)?.to_f32()
+                            let collds_cands = cur.u64_or("collds_candidates", 12)?
+                            let collds_alpha = cur.f64_or("collds_alpha", 0.62)?.to_f32()
                             let collds_off = cur.u64_or("landmark_offset", 0)?
+                            let collds_s1_pct = cur.u64_or("collds_stage1_pct", 60)?
                             let q_vec_opt = parse_opt_f32_quantized(cur, "query_embedding_f32")?
                             let final_qv: Option<Vec<i8>> = if q_vec_opt.is_some() {
                                 q_vec_opt
@@ -496,7 +497,7 @@ pub fn serve_http(
                                                 r_idx.push(ranked[ri].index)
                                                 r_sc.push(ranked[ri].hybrid_milli)
                                             }
-                                            vaultir.engine.rerank_bundle(bundle, r_idx, r_sc, top_k)
+                                            vaultir.engine.rerank_bundle_zscore(bundle, r_idx, r_sc, collds_s1_pct, top_k)
                                         }
                                         .None => bundle
                                     }

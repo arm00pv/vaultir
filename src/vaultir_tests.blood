@@ -157,7 +157,7 @@ test "mcp + server: JSON-RPC 2.0 MCP tools and HTTP endpoints work end-to-end" {
 
     // HTTP router endpoints
     let h = vaultir.server.handle_request(mut eng, "GET", "/health", "")
-    assert h.status_code == 200 && h.body.contains("0.7.0")
+    assert h.status_code == 200 && h.body.contains("0.7.2")
     let ui = vaultir.server.handle_request(mut eng, "GET", "/ui", "")
     assert ui.status_code == 200 && ui.body.contains("VaultIR Memory Engine")
     let hr = vaultir.server.handle_request(mut eng, "POST", "/v1/remember", "{\"content\":\"HTTP doc chunk test.\",\"scope\":\"http\"}")
@@ -290,4 +290,7 @@ test "collds: Stage-2 Pulse-ColLDS MaxSim JSON parser & deterministic ctxir bund
     assert b2.hits.len() == 2 && b2.hits[0].id == orig_second_id && b2.hits[0].score_milli == 742
     // Deterministic ctxir SortById prefix hash MUST stay identical when the same 2 memories are kept!
     assert b2.ctxir_prefix_hash == b1.ctxir_prefix_hash
+    // Stage-2 Z-score hybrid fusion preserves deterministic ctxir prefix hash and fuses Stage-1 + Stage-2!
+    let b3 = vaultir.engine.rerank_bundle_zscore(b1, [1u64, 0u64], [950u64, 100u64], 40u64, 2)
+    assert b3.hits.len() == 2 && b3.ctxir_prefix_hash == b1.ctxir_prefix_hash && b3.hits[0].score_milli >= b3.hits[1].score_milli
 }
