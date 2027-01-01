@@ -717,7 +717,7 @@ pub fn VaultEngine.search(mut v: VaultEngine, q: SearchQuery) -> SearchBundle {
         let bm25_sc64 = (bm25_score_milli.get_cloned(i) ?? 0).to_i64()
         let bm25_z: u64 = if max_bm25_milli > 0 && bm25_sc64 > mean_bm25 {
             let raw_z = ((bm25_sc64 - mean_bm25) * 250) / mad_bm25
-            std.num.min(1000u64, raw_z.to_u64())
+            std.num.min(2000u64, raw_z.to_u64())
         } else if max_bm25_milli > 0 && cos_cnt <= 1 && bm25_sc64 > 0 {
             1000
         } else {
@@ -736,7 +736,7 @@ pub fn VaultEngine.search(mut v: VaultEngine, q: SearchQuery) -> SearchBundle {
         }
         let vec_z: u64 = if c64 > mean_cos {
             let raw_z = ((c64 - mean_cos) * 250) / mad_cos
-            std.num.min(1000u64, raw_z.to_u64())
+            std.num.min(4000u64, raw_z.to_u64())
         } else if cos_cnt <= 1 && cos > 50 {
             cos.to_u64()
         } else {
