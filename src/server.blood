@@ -118,7 +118,7 @@ refreshStats(); setInterval(refreshStats, 2000);
 /// Pure HTTP router for VaultIR (testable deterministically without socket/Fs I/O).
 pub fn handle_request(mut v: vaultir.engine.VaultEngine, method: str, path: str, body: str) -> HttpResponse {
     if method == "GET" && path == "/health" {
-        return ok_json("{\"status\":\"ok\",\"engine\":\"vaultir-blood\",\"version\":\"0.7.3\"}")
+        return ok_json("{\"status\":\"ok\",\"engine\":\"vaultir-blood\",\"version\":\"0.8.0\",\"cross_rerank\":true}")
     }
     if method == "GET" && path == "/stats" {
         return ok_json(v.stats().to_json())
