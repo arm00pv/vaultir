@@ -294,3 +294,10 @@ test "collds: Stage-2 Pulse-ColLDS MaxSim JSON parser & deterministic ctxir bund
     let b3 = vaultir.engine.rerank_bundle_zscore(b1, [1u64, 0u64], [950u64, 100u64], 40u64, 2)
     assert b3.hits.len() == 2 && b3.ctxir_prefix_hash == b1.ctxir_prefix_hash && b3.hits[0].score_milli >= b3.hits[1].score_milli
 }
+
+test "rerank: Stage-3 PulseRerank /v1/rerank JSON parser preserves linear logit spacing" {
+    let j = "{\"object\":\"list\",\"model\":\"pulse-rerank\",\"results\":[{\"index\":1,\"relevance_score\":0.942,\"logit\":2.790},{\"index\":0,\"relevance_score\":0.119,\"logit\":-2.000}]}"
+    let Some(rk) = vaultir.embed_client.parse_cross_rerank_response(j) else { assert false; return }
+    assert rk.len() == 2 && rk[0].index == 1 && rk[0].logit_milli == 2790 && rk[0].score_milli == 12790
+    assert rk[1].index == 0 && rk[1].logit_milli == -2000 && rk[1].score_milli == 8000
+}

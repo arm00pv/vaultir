@@ -227,6 +227,7 @@ pub fn main() -> u8 {
                 let embed_model = ""
                 let embed_port: u16 = 11434
                 let embed_dims: u64 = 0
+                let rerank_port: u16 = 0
                 let i: u64 = 1
                 while i < args.len() {
                     if args[i] == "--port" && i + 1 < args.len() {
@@ -244,6 +245,9 @@ pub fn main() -> u8 {
                     } else if args[i] == "--embed-dimensions" && i + 1 < args.len() {
                         embed_dims = std.num.parse_u64(args[i + 1]) ?? 0
                         i += 2
+                    } else if args[i] == "--rerank-port" && i + 1 < args.len() {
+                        rerank_port = (std.num.parse_u64(args[i + 1]) ?? 0).to_u16()
+                        i += 2
                     } else {
                         i += 1
                     }
@@ -253,7 +257,12 @@ pub fn main() -> u8 {
                 } else {
                     .None
                 }
-                vaultir.server.serve_http(port, vault_path, ecfg)?
+                let rcfg: Option<vaultir.embed_client.EmbedConfig> = if rerank_port > 0 {
+                    .Some(vaultir.embed_client.EmbedConfig { port: rerank_port, model: "pulse-rerank" })
+                } else {
+                    .None
+                }
+                vaultir.server.serve_http(port, vault_path, ecfg, rcfg)?
             } else if cmd == "mcp" {
                 let vault_path: Option<str> = .None
                 if args.len() >= 3 && args[1] == "--vault" {

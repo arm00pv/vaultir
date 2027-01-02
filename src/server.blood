@@ -414,6 +414,7 @@ pub fn serve_http(
     port: u16,
     vault_path: Option<str>,
     embed_cfg: Option<vaultir.embed_client.EmbedConfig> = .None,
+    rerank_cfg: Option<vaultir.embed_client.EmbedConfig> = .None,
 ) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
     let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
@@ -429,10 +430,13 @@ pub fn serve_http(
         }
     }
 
-    std.sys.Stdio.write_out("VaultIR v0.7.2 Neural-Priority Lifted-Z Hybrid + Stage-2 Z-Score Pulse-ColLDS MaxSim Rerank + MRL Indexer + Graph-RAG Server on http://127.0.0.1:${port}\n")?
+    std.sys.Stdio.write_out("VaultIR v0.8.0 Neural-Priority Lifted-Z Hybrid + Stage-2 Pulse-ColLDS MaxSim + Stage-3 PulseRerank Cross-Encoder + Graph-RAG Server on http://127.0.0.1:${port}\n")?
     std.sys.Stdio.write_out("  Explorer UI  : http://127.0.0.1:${port}/ui\n")?
     if embed_cfg is .Some(ec) {
         std.sys.Stdio.write_out("  Neural Embed : http://${ec.host}:${ec.port} (model=${ec.model})\n")?
+    }
+    if rerank_cfg is .Some(rc) {
+        std.sys.Stdio.write_out("  Cross Rerank : http://${rc.host}:${rc.port} (/v1/rerank)\n")?
     }
 
     loop (served: u64 = 0) {
@@ -472,13 +476,18 @@ pub fn serve_http(
                             let q_long = vaultir.bm25.tokenize_code_and_text(query).len() >= 32
                             let def_s1_pct: u64 = if q_long { 70 } else { 78 }
                             let collds_s1_pct = cur.u64_or("collds_stage1_pct", def_s1_pct)?
+                            let cross_rerank = cur.bool_or("cross_rerank", false)?
+                            let cross_cands = cur.u64_or("cross_candidates", 16)?
+                            let cross_s2_pct = cur.u64_or("cross_stage2_pct", 80)?
                             let q_vec_opt = parse_opt_f32_quantized(cur, "query_embedding_f32")?
                             let final_qv: Option<Vec<i8>> = if q_vec_opt.is_some() {
                                 q_vec_opt
                             } else {
                                 .Some(vaultir.embed_client.embed_with_fallback(embed_cfg, query))
                             }
-                            let fetch_k = if collds_rerank { std.num.max(top_k, std.num.min(32u64, collds_cands)) } else { top_k }
+                            let fetch_k = top_k
+                            if collds_rerank { fetch_k = std.num.max(fetch_k, std.num.min(32u64, collds_cands)) }
+                            if cross_rerank { fetch_k = std.num.max(fetch_k, std.num.min(32u64, cross_cands)) }
                             let bundle = eng.search(vaultir.engine.SearchQuery {
                                 text: query.clone()
                                 scope_filter: scope
@@ -487,7 +496,8 @@ pub fn serve_http(
                                 query_vec_i8: final_qv
                                 expand_graph: expand
                             })
-                            let final_bundle = if collds_rerank && bundle.hits.len() > 1 {
+                            let s2_keep = if cross_rerank { fetch_k } else { top_k }
+                            let stage2_bundle = if collds_rerank && bundle.hits.len() > 1 {
                                 let mut_docs: Vec<str> = Vec.with_capacity(bundle.hits.len())
                                 for hi in 0..bundle.hits.len() { mut_docs.push(bundle.hits[hi].content.clone()) }
                                 match embed_cfg {
@@ -499,7 +509,7 @@ pub fn serve_http(
                                                 r_idx.push(ranked[ri].index)
                                                 r_sc.push(ranked[ri].hybrid_milli)
                                             }
-                                            vaultir.engine.rerank_bundle_zscore(bundle, r_idx, r_sc, collds_s1_pct, top_k)
+                                            vaultir.engine.rerank_bundle_zscore(bundle, r_idx, r_sc, collds_s1_pct, s2_keep)
                                         }
                                         .None => bundle
                                     }
@@ -507,6 +517,28 @@ pub fn serve_http(
                                 }
                             } else {
                                 bundle
+                            }
+                            let final_bundle = if cross_rerank && stage2_bundle.hits.len() > 1 {
+                                let rr_docs: Vec<str> = Vec.with_capacity(stage2_bundle.hits.len())
+                                for hi in 0..stage2_bundle.hits.len() { rr_docs.push(stage2_bundle.hits[hi].content.clone()) }
+                                let rr_target: Option<vaultir.embed_client.EmbedConfig> = if rerank_cfg.is_some() { rerank_cfg } else { embed_cfg }
+                                match rr_target {
+                                    .Some(rc) => match vaultir.embed_client.fetch_cross_rerank(rc, query, rr_docs, 384) {
+                                        .Some(ranked) => {
+                                            let r_idx: Vec<u64> = Vec.with_capacity(ranked.len())
+                                            let r_sc: Vec<u64> = Vec.with_capacity(ranked.len())
+                                            for ri in 0..ranked.len() {
+                                                r_idx.push(ranked[ri].index)
+                                                r_sc.push(ranked[ri].score_milli)
+                                            }
+                                            vaultir.engine.rerank_bundle_zscore(stage2_bundle, r_idx, r_sc, cross_s2_pct, top_k)
+                                        }
+                                        .None => stage2_bundle
+                                    }
+                                    .None => stage2_bundle
+                                }
+                            } else {
+                                stage2_bundle
                             }
                             ok_json(final_bundle.to_json())
                         } catch {

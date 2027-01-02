@@ -389,3 +389,103 @@ pub fn fetch_collds_rerank(cfg: EmbedConfig, query: str, docs: [str], alpha: f32
     let body_v: view str = full[(sep + 4)..full.len()]
     parse_collds_rerank_response(body_v.to_owned())
 }
+
+@derive(Copy, Eq, Show)
+pub struct CrossRerankItem {
+    pub index: u64
+    pub score_milli: u64
+    pub logit_milli: i32
+}
+
+/// Parse `PulseNet v2.1.0` / `pulsenet-edge v1.6.0` `POST /v1/rerank` JSON response into ranked items.
+/// Maps `logit` smoothly onto `[0..20000]` milli-units (`(logit + 10.0) * 1000`, clamped >= 0) so integer MAD Z-score
+/// preserves exact linear logit spacing without sigmoid saturation!
+pub fn parse_cross_rerank_response(body_json: str) -> Option<Vec<CrossRerankItem>> {
+    let cur = std.json.Cursor.new(body_json)
+    let res: Option<Vec<CrossRerankItem>> = try {
+        if cur.opt_field("results")? is .Some(arr) {
+            let out: Vec<CrossRerankItem> = []
+            let iter = arr
+            while iter.next_elem()? is .Some(item) {
+                let idx = item.u64_or("index", 0)?
+                let rel_f = item.f64_or("relevance_score", 0.0)?
+                let logit_f = item.f64_or("logit", rel_f * 10.0 - 5.0)?
+                let shifted = if logit_f < -10.0 { 0.0 } else { logit_f + 10.0 }
+                let sm = (shifted * 1000.0 + 0.5).to_i64().to_u64()
+                let lm = (logit_f * 1000.0).to_i64().to_i32()
+                out.push(CrossRerankItem { index: idx, score_milli: sm, logit_milli: lm })
+            }
+            if !out.is_empty() { return .Some(out) }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None
+    }
+    res
+}
+
+/// Stage-3 Cross-Contextualized Hadamard `Tri-LDS v5` Reranking via `POST /v1/rerank`.
+pub fn fetch_cross_rerank(cfg: EmbedConfig, query: str, docs: [str], max_tokens: u64 = 384) -> Option<Vec<CrossRerankItem>> needs { std.sys.Net } {
+    if docs.is_empty() { return .Some([]) }
+    let ip: std.sys.Ipv4Addr = if cfg.host == "localhost" || cfg.host == "127.0.0.1" {
+        std.sys.Ipv4Addr.LOCALHOST
+    } else {
+        match try std.sys.Ipv4Addr.parse(cfg.host) {
+            .Ok(parsed) => parsed
+            .Err(_) => return .None
+        }
+    }
+    let addr = std.sys.SocketAddr.V4 { ip, port: cfg.port }
+    let fd = match try std.sys.Net.connect(addr, .None) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    defer std.sys.Net.close_quiet(move fd)
+
+    let est: u64 = query.len() + 192
+    for i in 0..docs.len() { est += docs[i].len() + 8 }
+    let body = std.bytes.Bytes.with_capacity(est)
+    body.push_str("{\"query\":")
+    vaultir.chunk.push_json_str(mut body, query)
+    body.push_str(",\"documents\":[")
+    for i in 0..docs.len() {
+        if i > 0 { body.push_byte(',') }
+        vaultir.chunk.push_json_str(mut body, docs[i])
+    }
+    body.push_str("],\"max_tokens\":")
+    body.push_u64(max_tokens)
+    body.push_byte('}')
+
+    let req = std.bytes.Bytes.with_capacity(body.len() + 192)
+    req.push_str("POST /v1/rerank HTTP/1.1\r\nHost: ")
+    req.push_str(cfg.host)
+    req.push_byte(':')
+    req.push_u64(cfg.port.to_u64())
+    req.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    req.push_u64(body.len())
+    req.push_str("\r\nConnection: close\r\n\r\n")
+    req.push_bytes(body.view_of())
+
+    std.sys.Net.send(fd, req) catch {
+        std.sys.IoError { .. } => return .None
+    }
+
+    let raw = std.bytes.Bytes.with_capacity(16384)
+    let chunk = std.bytes.Bytes.with_capacity(4096)
+    for _i in 0..256 {
+        chunk.clear()
+        let n = std.sys.Net.recv(fd, mut chunk) catch {
+            std.sys.IoError { .. } => break
+        }
+        if n == 0 { break }
+        raw.push_bytes(chunk.view_of())
+        if raw.len() > 2_097_152 { break }
+    }
+    let full = raw.to_str() ?? ""
+    if !full.starts_with("HTTP/1.1 200") && !full.starts_with("HTTP/1.0 200") {
+        return .None
+    }
+    let Some(sep) = (try full.find("\r\n\r\n")).ok() else { return .None }
+    let body_v: view str = full[(sep + 4)..full.len()]
+    parse_cross_rerank_response(body_v.to_owned())
+}
